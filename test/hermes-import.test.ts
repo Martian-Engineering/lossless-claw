@@ -1,0 +1,192 @@
+import { DatabaseSync } from "node:sqlite";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { runSessionMigration } from "../src/migrate-sessions.js";
+import { readHermesTranscript } from "../src/hermes-transcript.js";
+import { closeLcmConnection, createLcmDatabaseConnection } from "../src/db/connection.js";
+import { ConversationStore } from "../src/store/conversation-store.js";
+
+const roots: string[] = [];
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "lcm-hermes-synthetic-"));
+  roots.push(root);
+  const file = join(root, "state.db");
+  const dbPath = join(root, "lcm.db");
+  const db = new DatabaseSync(file);
+  db.exec(readFileSync(new URL("./fixtures/hermes-schema.sql", import.meta.url), "utf8"));
+  db.exec("INSERT INTO sessions(id, source, started_at, system_prompt) VALUES ('selected', 'cli', 1000, 'private prompt excluded'), ('other', 'cli', 1000, NULL)");
+  db.exec("INSERT INTO messages(session_id, role, content, timestamp) VALUES ('selected', 'user', 'early canary', 1001), ('other', 'user', 'other session excluded', 1000)");
+  const options = { sourceFormat: "hermes" as const, files: [file], hermesSessionId: "selected",
+    sessionId: "target", sessionKey: "agent:main:hermes", dbPath, stateDir: root };
+  return { root, file, dbPath, db, options };
+}
+
+function query(dbPath: string, sql: string) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return db.prepare(sql).all(); } finally { db.close(); }
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  closeLcmConnection();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe("Hermes selected-session import", () => {
+  it("dry-runs without creating a destination or changing the source", async () => {
+    const f = fixture(); f.db.close();
+    const before = readFileSync(f.file);
+    const result = await runSessionMigration(f.options);
+    expect(result.files[0]).toMatchObject({ status: "would-import", candidateMessages: 1 });
+    expect(existsSync(f.dbPath)).toBe(false);
+    expect(readFileSync(f.file)).toEqual(before);
+  });
+
+  it("preserves content, tools, timestamps, raw sidecars, FTS and explicit binding", async () => {
+    const f = fixture();
+    const calls = JSON.stringify([{ id: "call1", type: "function", function: { name: "lookup", arguments: '{"query":"tool-canary"}' } }]);
+    f.db.prepare("INSERT INTO messages(session_id,role,content,tool_calls,timestamp,reasoning_content,reasoning_details,display_identity) VALUES ('selected','assistant',NULL,?,1002,'thinking','{opaque}',?)").run(calls, Buffer.from([1, 2]));
+    f.db.exec("INSERT INTO messages(session_id,role,content,tool_call_id,tool_name,timestamp) VALUES ('selected','tool','tool output canary','call1','lookup',1003)");
+    f.db.prepare("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected','assistant',?,1004)").run('\0json:' + JSON.stringify([{ type: "text", text: "structured reply" }, { type: "image_url", image_url: { url: "https://example.invalid/image" } }]));
+    f.db.close();
+    const result = await runSessionMigration({ ...f.options, apply: true });
+    expect(result.errorFiles).toBe(0);
+    expect(result.importedMessages).toBe(4);
+    expect(query(f.dbPath, "SELECT session_id, session_key FROM conversations")[0]).toMatchObject({ session_id: "target", session_key: "agent:main:hermes" });
+    const rows = query(f.dbPath, "SELECT role, content, transcript_entry_id, created_at FROM messages ORDER BY seq");
+    expect(rows.map((row) => row.role)).toEqual(["user", "assistant", "tool", "assistant"]);
+    expect(rows[1].content).toContain("tool-canary");
+    expect(rows[2].content).toContain("tool output canary");
+    expect(rows.every((row) => row.transcript_entry_id === null)).toBe(true);
+    expect(String(rows[0].created_at)).toContain("1970-01-01 00:16:41");
+    const metadata = query(f.dbPath, "SELECT metadata FROM message_parts WHERE json_extract(metadata, '$.hermesSource.rowId') IS NOT NULL")
+      .map((part) => JSON.parse(String(part.metadata)).hermesSource);
+    expect(metadata[1].sourceRecord.tool_calls).toBe(calls);
+    expect(metadata[1].sourceRecord.display_identity).toEqual({ encoding: "base64", data: "AQI=" });
+    expect(JSON.stringify(metadata)).not.toContain("private prompt excluded");
+    expect(query(f.dbPath, "SELECT * FROM messages_fts WHERE messages_fts MATCH 'canary'").length).toBeGreaterThan(0);
+    expect(query(f.dbPath, "SELECT * FROM message_parts WHERE tool_call_id = 'call1'").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("backs up, replays without duplicates, and accepts append-only rows despite unrelated session activity", async () => {
+    const f = fixture(); f.db.close();
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(1);
+    const replay = await runSessionMigration({ ...f.options, apply: true });
+    expect(replay.files[0].status).toBe("up-to-date");
+    expect(replay.backupPath && existsSync(replay.backupPath)).toBe(true);
+    const source = new DatabaseSync(f.file);
+    source.exec("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('other','user','unrelated',1005), ('selected','assistant','new reply',1000)");
+    source.exec("UPDATE sessions SET message_count=999 WHERE id='selected'"); source.close();
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(1);
+    expect(query(f.dbPath, "SELECT content FROM messages ORDER BY seq").map((row) => row.content)).toEqual(["early canary", "new reply"]);
+  });
+
+  it.each(["rewrite", "truncate", "archival-rewrite", "metadata-rewrite"])("rejects %s without changing imported rows", async (mode) => {
+    const f = fixture();
+    f.db.exec("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected','system','archive canary',1002)"); f.db.close();
+    await runSessionMigration({ ...f.options, apply: true });
+    const source = new DatabaseSync(f.file);
+    source.exec(mode === "rewrite" ? "UPDATE messages SET content='changed' WHERE session_id='selected' AND role='user'"
+      : mode === "truncate" ? "DELETE FROM messages WHERE session_id='selected' AND role='system'"
+        : mode === "archival-rewrite" ? "UPDATE messages SET content='changed' WHERE session_id='selected' AND role='system'"
+          : "UPDATE sessions SET started_at=2000 WHERE id='selected'"); source.close();
+    const result = await runSessionMigration({ ...f.options, apply: true });
+    expect(result.errorFiles).toBe(1);
+    expect(query(f.dbPath, "SELECT content FROM messages")).toEqual([{ content: "early canary" }]);
+  });
+
+  it("archives nonconversation/rewound/summary rows but imports compacted originals and explicitly selected hidden sessions", async () => {
+    const f = fixture();
+    f.db.exec("UPDATE sessions SET hidden=1,archived=1 WHERE id='selected'; UPDATE messages SET active=0,compacted=1 WHERE session_id='selected'");
+    f.db.exec("INSERT INTO messages(session_id,role,content,timestamp,active,_compressed_summary) VALUES ('selected','user','rewound',1002,0,0),('selected','user','summary',1003,1,1),('selected','session_meta','meta',1004,1,0)"); f.db.close();
+    const source = readHermesTranscript(f.file, "selected");
+    expect(source.messages.length).toBe(1); expect(source.archivedRecords.length).toBe(3);
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(1);
+    const db = new DatabaseSync(f.file);
+    db.exec("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected','system','archive append',1005)"); db.close();
+    expect((await runSessionMigration({ ...f.options, apply: true })).files[0].status).toBe("up-to-date");
+    expect(JSON.parse(String(query(f.dbPath, "SELECT metadata FROM message_parts ORDER BY ordinal LIMIT 1")[0].metadata)).hermesSource.archivedRecords.length).toBe(4);
+  });
+
+  it("rejects source/destination aliasing before any schema or backup writes", async () => {
+    const f = fixture(); f.db.close(); const alias = join(f.root, "alias.db"); linkSync(f.file, alias);
+    await expect(runSessionMigration({ ...f.options, dbPath: alias, apply: true })).rejects.toThrow("different databases");
+    expect(readHermesTranscript(f.file, "selected").messages.length).toBe(1);
+  });
+
+  it("deduplicates proven compaction clones but preserves genuinely repeated text", async () => {
+    const f = fixture();
+    f.db.exec("UPDATE messages SET message_uid='stable', active=0, compacted=1 WHERE session_id='selected'");
+    f.db.exec("INSERT INTO messages(session_id,role,content,timestamp,message_uid) VALUES ('selected','user','early canary',1001,'stable'), ('selected','user','early canary',1001,'different')"); f.db.close();
+    const source = readHermesTranscript(f.file, "selected");
+    expect(source.messages.length).toBe(2); expect(source.archivedRecords.length).toBe(1);
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(2);
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(0);
+  });
+
+  it("reads committed WAL rows and decodes only sentinel-prefixed structured content", async () => {
+    const f = fixture(); f.db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+    f.db.prepare("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected','user',?,1002)")
+      .run('[{"type":"text","text":"literal JSON"}]');
+    f.db.prepare("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected','assistant',?,1003)")
+      .run('\0json:' + JSON.stringify('\0json:literal sentinel'));
+    expect(existsSync(f.file + "-wal")).toBe(true);
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(3);
+    expect(query(f.dbPath, "SELECT content FROM messages ORDER BY seq").map((row) => row.content))
+      .toEqual(["early canary", '[{"type":"text","text":"literal JSON"}]', '\0json:literal sentinel']);
+    f.db.close();
+  });
+
+  it("rejects replay with missing receipts or a second source binding", async () => {
+    const f = fixture();
+    f.db.exec("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('other','assistant','different source',1002)"); f.db.close();
+    await runSessionMigration({ ...f.options, apply: true });
+    expect((await runSessionMigration({ ...f.options, hermesSessionId: "other", apply: true })).errorFiles).toBe(1);
+    const db = new DatabaseSync(f.dbPath);
+    db.exec("UPDATE message_parts SET metadata=json_remove(metadata,'$.hermesSource.acceptedPrefix')"); db.close();
+    expect((await runSessionMigration({ ...f.options, apply: true })).errorFiles).toBe(1);
+    expect(query(f.dbPath, "SELECT COUNT(*) AS n FROM messages")[0].n).toBe(1);
+  });
+
+  it("rejects missing sessions and malformed tool calls before creating a destination", async () => {
+    const f = fixture();
+    f.db.exec("UPDATE messages SET tool_calls='not json' WHERE session_id='selected'"); f.db.close();
+    expect((await runSessionMigration({ ...f.options, apply: true })).errorFiles).toBe(1);
+    expect((await runSessionMigration({ ...f.options, hermesSessionId: "missing", apply: true })).errorFiles).toBe(1);
+    expect(existsSync(f.dbPath)).toBe(false);
+  });
+
+  it("rejects conflicting bindings and native messages in the destination", async () => {
+    const f = fixture(); f.db.close();
+    await runSessionMigration({ ...f.options, apply: true });
+    expect((await runSessionMigration({ ...f.options, sessionKey: "different", apply: true })).files[0].reason).toBe("destination-binding-mismatch");
+    const db = createLcmDatabaseConnection(f.dbPath);
+    await new ConversationStore(db).createMessage({ conversationId: 1, seq: 2, role: "user", content: "live turn", tokenCount: 2 });
+    closeLcmConnection(db);
+    expect((await runSessionMigration({ ...f.options, apply: true })).errorFiles).toBe(1);
+    expect(query(f.dbPath, "SELECT COUNT(*) AS n FROM messages")[0].n).toBe(2);
+  });
+
+  it("rolls back a source change during message persistence", async () => {
+    const f = fixture(); f.db.close();
+    const original = ConversationStore.prototype.createMessage;
+    vi.spyOn(ConversationStore.prototype, "createMessage").mockImplementationOnce(async function(this: ConversationStore, input) {
+      const source = new DatabaseSync(f.file);
+      source.exec("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected','assistant','concurrent',1005)"); source.close();
+      return original.call(this, input);
+    });
+    expect((await runSessionMigration({ ...f.options, apply: true })).errorFiles).toBe(1);
+    expect(query(f.dbPath, "SELECT COUNT(*) AS n FROM messages")[0].n).toBe(0);
+    expect(query(f.dbPath, "SELECT COUNT(*) AS n FROM conversations")[0].n).toBe(0);
+  });
+
+  it.each([
+    { hermesSessionId: undefined }, { sessionId: undefined }, { sessionKey: undefined },
+    { files: [] }, { files: ["one", "two"] }, { sessionDirs: ["dir"] }, { limit: 1 }, { since: "2020-01-01" },
+  ])("validates explicit single-source options before discovery: %j", async (overrides) => {
+    await expect(runSessionMigration({ sourceFormat: "hermes", files: ["missing"], hermesSessionId: "selected",
+      sessionId: "target", sessionKey: "key", ...overrides })).rejects.toThrow();
+  });
+});
