@@ -170,6 +170,48 @@ describe("commitTurn budget without a current host allowance", () => {
 
     expect(budgets).toEqual([128_000]);
   });
+
+  it("remembers the smaller of assemble's direct budget and host settings", async () => {
+    const engine = createEngine();
+    await engine.commitTurn(commitParams(0));
+    await engine.assemble({
+      sessionId, sessionKey, messages: [], tokenBudget: 500_000, runtimeSettings: hostSettings(64_000),
+    });
+    const budgets = captureEvaluatedBudgets(engine);
+
+    await engine.commitTurn(commitParams(1));
+
+    expect(budgets).toEqual([64_000]);
+  });
+
+  it("remembers a maintenance call's host budget even when execution is not approved", async () => {
+    const engine = createEngine();
+    await engine.commitTurn(commitParams(0));
+    await assembleWithBudget(engine, 500_000);
+    await engine.maintain({ sessionId, sessionKey, sessionFile: "", runtimeSettings: hostSettings(64_000) });
+    const budgets = captureEvaluatedBudgets(engine);
+
+    await engine.commitTurn(commitParams(1));
+
+    expect(budgets).toEqual([64_000]);
+  });
+
+  it("evicts the least recently used remembered budget, counting reads as use", () => {
+    const engine = createEngine();
+    const internal = engine as unknown as {
+      rememberHostTokenBudget: (conversationId: number, tokenBudget: number) => void;
+      recallHostTokenBudget: (conversationId: number) => number | undefined;
+    };
+    for (let conversationId = 1; conversationId <= 100; conversationId++) {
+      internal.rememberHostTokenBudget(conversationId, 500_000);
+    }
+
+    expect(internal.recallHostTokenBudget(1)).toBe(500_000);
+    internal.rememberHostTokenBudget(101, 500_000);
+
+    expect(internal.recallHostTokenBudget(1)).toBe(500_000);
+    expect(internal.recallHostTokenBudget(2)).toBeUndefined();
+  });
 });
 
 describe("deferred maintenance budget without a current host allowance", () => {

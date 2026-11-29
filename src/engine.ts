@@ -1011,9 +1011,14 @@ export class LcmContextEngine implements ContextEngine {
     }
   }
 
-  /** Return the latest host-supplied allowance this engine saw for a conversation. */
+  /** Return the latest host-supplied allowance for a conversation and mark it recently used. */
   private recallHostTokenBudget(conversationId: number): number | undefined {
-    return this.lastHostTokenBudgetByConversation.get(conversationId);
+    const tokenBudget = this.lastHostTokenBudgetByConversation.get(conversationId);
+    if (tokenBudget !== undefined) {
+      this.lastHostTokenBudgetByConversation.delete(conversationId);
+      this.lastHostTokenBudgetByConversation.set(conversationId, tokenBudget);
+    }
+    return tokenBudget;
   }
 
   /** A fresh host allowance supersedes debt's historical evaluation budget. */
@@ -3455,10 +3460,6 @@ export class LcmContextEngine implements ContextEngine {
       changed: false, bytesFreed: 0, rewrittenEntries: 0, reason,
     });
     if (!conversation) return unchanged("conversation not found");
-    if (!hostApprovedRuntimeMaintenance) return unchanged("no deferred maintenance work");
-
-    const queued = this.maintenanceRequests.get(queueKey);
-    const request = queued?.conversationId === conversation.conversationId ? queued : undefined;
     const hostTokenBudget = this.resolveTokenBudget({
       runtimeSettings: params.runtimeSettings,
       runtimeContext: params.runtimeContext,
@@ -3466,6 +3467,10 @@ export class LcmContextEngine implements ContextEngine {
     if (hostTokenBudget !== undefined) {
       this.rememberHostTokenBudget(conversation.conversationId, hostTokenBudget);
     }
+    if (!hostApprovedRuntimeMaintenance) return unchanged("no deferred maintenance work");
+
+    const queued = this.maintenanceRequests.get(queueKey);
+    const request = queued?.conversationId === conversation.conversationId ? queued : undefined;
     const tokenBudget = this.applyAssemblyBudgetCap(
       hostTokenBudget
         ?? this.recallHostTokenBudget(conversation.conversationId)
@@ -4622,11 +4627,17 @@ export class LcmContextEngine implements ContextEngine {
         }
       }
 
-      const hostTokenBudget = this.normalizeObservedTokenCount(params.tokenBudget);
+      const hostTokenBudget = this.resolveTokenBudget({
+        tokenBudget: params.tokenBudget,
+        runtimeSettings: params.runtimeSettings,
+        runtimeContext: params.runtimeContext,
+      });
       if (hostTokenBudget !== undefined) {
         this.rememberHostTokenBudget(conversation.conversationId, hostTokenBudget);
       }
-      const tokenBudget = this.applyAssemblyBudgetCap(hostTokenBudget ?? 128_000);
+      const tokenBudget = this.applyAssemblyBudgetCap(
+        this.normalizeObservedTokenCount(params.tokenBudget) ?? 128_000,
+      );
       const resolvedContextThreshold = this.contextThresholdResolver.resolve({
         sessionKey: params.sessionKey,
         runtime: readRuntimeModelContext(asRecord(params.runtimeContext), { model: params.model }),
