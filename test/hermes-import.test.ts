@@ -134,9 +134,35 @@ describe("Hermes selected-session import", () => {
       .run('\0json:' + JSON.stringify('\0json:literal sentinel'));
     expect(existsSync(f.file + "-wal")).toBe(true);
     expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(3);
-    expect(query(f.dbPath, "SELECT content FROM messages ORDER BY seq").map((row) => row.content))
-      .toEqual(["early canary", '[{"type":"text","text":"literal JSON"}]', '\0json:literal sentinel']);
+    // Node 22 truncates direct TEXT reads at NUL; inspect the actual stored bytes.
+    expect(query(f.dbPath, "SELECT hex(CAST(content AS BLOB)) AS content_hex FROM messages ORDER BY seq").map((row) => row.content_hex))
+      .toEqual(["early canary", '[{"type":"text","text":"literal JSON"}]', '\0json:literal sentinel']
+        .map((content) => Buffer.from(content).toString("hex").toUpperCase()));
     f.db.close();
+  });
+
+  it("preserves NUL-bearing source text and detects rewrites after NUL in provenance", async () => {
+    const f = fixture();
+    const content = '\0json:' + JSON.stringify([{ type: "text", text: "structured snowman ☃" }]);
+    const reasoning = "before\0after";
+    f.db.prepare("UPDATE sessions SET source=? WHERE id='selected'").run("cli\0origin");
+    f.db.prepare("UPDATE messages SET content=?, reasoning=?, display_identity=? WHERE session_id='selected'")
+      .run(content, reasoning, Buffer.from([0, 255]));
+    f.db.close();
+    const source = readHermesTranscript(f.file, "selected");
+    expect(source.session.source).toBe("cli\0origin");
+    expect(source.messages[0].row).toMatchObject({ content, reasoning,
+      display_identity: { encoding: "base64", data: "AP8=" } });
+    expect(source.messages[0].message.content).toEqual([{ type: "text", text: "structured snowman ☃" }]);
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(1);
+    expect(query(f.dbPath, "SELECT content FROM messages")[0].content).toBe("structured snowman ☃");
+    const metadata = JSON.parse(String(query(f.dbPath, "SELECT metadata FROM message_parts ORDER BY ordinal LIMIT 1")[0].metadata));
+    expect(metadata.hermesSource.sourceRecord).toMatchObject({ content, reasoning });
+    expect((await runSessionMigration({ ...f.options, apply: true })).files[0].status).toBe("up-to-date");
+    const db = new DatabaseSync(f.file);
+    db.prepare("UPDATE messages SET reasoning=? WHERE session_id='selected'").run("before\0changed"); db.close();
+    expect((await runSessionMigration({ ...f.options, apply: true })).errorFiles).toBe(1);
+    expect(query(f.dbPath, "SELECT content FROM messages")).toEqual([{ content: "structured snowman ☃" }]);
   });
 
   it("rejects replay with missing receipts or a second source binding", async () => {

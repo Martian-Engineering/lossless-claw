@@ -28,9 +28,19 @@ function hash(value: unknown): string {
 
 function serializableRow(row: SourceRow): SourceRow {
   return Object.fromEntries(Object.keys(row).sort().map((key) => {
-    const value = row[key];
+    const stored = row[key];
+    const value = typeof stored === "string" ? JSON.parse(stored) : stored;
     return [key, value instanceof Uint8Array ? { encoding: "base64", data: Buffer.from(value).toString("base64") } : value];
   }));
+}
+
+function sourceProjection(columns: string[]): string {
+  // Node 22's SQLite TEXT conversion stops at NUL. JSON quoting escapes NUL
+  // before the native read; non-TEXT values retain their SQLite storage type.
+  return columns.map((name) => {
+    const column = '"' + name.replaceAll('"', '""') + '"';
+    return "CASE WHEN typeof(" + column + ") = 'text' THEN json_quote(" + column + ") ELSE " + column + " END AS " + column;
+  }).join(", ");
 }
 
 export function hermesPrefixHash(transcript: HermesTranscript, rowCount: number): string | null {
@@ -100,19 +110,20 @@ export function readHermesTranscript(file: string, sessionId: string): HermesTra
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; BEGIN");
-    const columns = new Set(db.prepare("PRAGMA table_info(messages)").all().map((row) => row.name));
+    const columns = db.prepare("PRAGMA table_info(messages)").all()
+      .map((row) => row.name).filter((name): name is string => typeof name === "string");
     for (const name of ["id", "session_id", "role", "content", "tool_call_id", "tool_calls", "tool_name", "timestamp"]) {
-      if (!columns.has(name)) {
+      if (!columns.includes(name)) {
         throw new Error("Unsupported Hermes schema: messages." + name + " is missing.");
       }
     }
     // Mutable session counters, prompts, model config and gateway state are not conversation history.
-    const session = db.prepare("SELECT id, source, started_at, parent_session_id FROM sessions WHERE id = ?")
+    const session = db.prepare("SELECT " + sourceProjection(["id", "source", "started_at", "parent_session_id"]) + " FROM sessions WHERE id = ?")
       .get(sessionId);
     if (!session) {
       throw new Error("The selected Hermes session does not exist.");
     }
-    const rows = db.prepare("SELECT * FROM messages WHERE session_id = ? ORDER BY id").all(sessionId)
+    const rows = db.prepare("SELECT " + sourceProjection(columns) + " FROM messages WHERE session_id = ? ORDER BY id").all(sessionId)
       .map(serializableRow);
     const messages: HermesSourceMessage[] = [];
     const archivedRecords: SourceRow[] = [];
