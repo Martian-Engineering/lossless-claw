@@ -521,6 +521,9 @@ export class LcmContextEngine implements ContextEngine {
   private maintenanceRequests = new Map<string, DeferredCompactionDebtDrainParams>();
   private previousAssembledMessagesByConversation = new Map<number, AssemblePrefixSnapshot>();
   private recentBootstrapImportsByConversation = new Map<number, BootstrapImportObservation>();
+  // Latest uncapped host prompt allowance per conversation in this engine, for
+  // lifecycle calls (for example commitTurn) whose host omits a current budget.
+  private lastHostTokenBudgetByConversation = new Map<number, number>();
   private deps: LcmDependencies;
 
   // ── Circuit breaker + summary spend guard ───────────────────────────────
@@ -995,8 +998,32 @@ export class LcmContextEngine implements ContextEngine {
     return undefined;
   }
 
+  /** Remember the latest host-supplied allowance for a conversation (bounded LRU). */
+  private rememberHostTokenBudget(conversationId: number, tokenBudget: number): void {
+    this.lastHostTokenBudgetByConversation.delete(conversationId);
+    this.lastHostTokenBudgetByConversation.set(conversationId, tokenBudget);
+    while (this.lastHostTokenBudgetByConversation.size > MAX_PREVIOUS_ASSEMBLED_SNAPSHOTS) {
+      const oldestConversationId = this.lastHostTokenBudgetByConversation.keys().next().value;
+      if (typeof oldestConversationId !== "number") {
+        break;
+      }
+      this.lastHostTokenBudgetByConversation.delete(oldestConversationId);
+    }
+  }
+
+  /** Return the latest host-supplied allowance for a conversation and mark it recently used. */
+  private recallHostTokenBudget(conversationId: number): number | undefined {
+    const tokenBudget = this.lastHostTokenBudgetByConversation.get(conversationId);
+    if (tokenBudget !== undefined) {
+      this.lastHostTokenBudgetByConversation.delete(conversationId);
+      this.lastHostTokenBudgetByConversation.set(conversationId, tokenBudget);
+    }
+    return tokenBudget;
+  }
+
   /** A fresh host allowance supersedes debt's historical evaluation budget. */
   private resolveDeferredCompactionTokenBudget(params: {
+    conversationId: number;
     tokenBudget: number;
     currentTokenBudget?: number;
     runtimeSettings?: ContextEngineRuntimeSettings;
@@ -1006,10 +1033,11 @@ export class LcmContextEngine implements ContextEngine {
       tokenBudget: params.currentTokenBudget,
       runtimeSettings: params.runtimeSettings,
       runtimeContext: params.runtimeContext,
-    });
-    // No current host allowance: retain the conservative legacy/debt fallback.
-    // In particular, an engine restart must not turn an old small-model debt
-    // budget into the larger default simply because the in-memory queue is gone.
+    }) ?? this.recallHostTokenBudget(params.conversationId);
+    // No current or remembered host allowance: retain the conservative
+    // legacy/debt fallback. In particular, an engine restart must not turn an
+    // old small-model debt budget into the larger default simply because the
+    // in-memory state is gone.
     return this.applyAssemblyBudgetCap(currentHostBudget ?? (
       recordedTokenBudget != null
         ? Math.min(params.tokenBudget, recordedTokenBudget)
@@ -3432,14 +3460,23 @@ export class LcmContextEngine implements ContextEngine {
       changed: false, bytesFreed: 0, rewrittenEntries: 0, reason,
     });
     if (!conversation) return unchanged("conversation not found");
+    const hostTokenBudget = this.resolveTokenBudget({
+      runtimeSettings: params.runtimeSettings,
+      runtimeContext: params.runtimeContext,
+    });
+    if (hostTokenBudget !== undefined) {
+      this.rememberHostTokenBudget(conversation.conversationId, hostTokenBudget);
+    }
     if (!hostApprovedRuntimeMaintenance) return unchanged("no deferred maintenance work");
 
     const queued = this.maintenanceRequests.get(queueKey);
     const request = queued?.conversationId === conversation.conversationId ? queued : undefined;
-    const tokenBudget = this.applyAssemblyBudgetCap(this.resolveTokenBudget({
-      runtimeSettings: params.runtimeSettings,
-      runtimeContext: params.runtimeContext,
-    }) ?? request?.tokenBudget ?? 128_000);
+    const tokenBudget = this.applyAssemblyBudgetCap(
+      hostTokenBudget
+        ?? this.recallHostTokenBudget(conversation.conversationId)
+        ?? request?.tokenBudget
+        ?? 128_000,
+    );
     const currentTokenCount = this.normalizeObservedTokenCount(params.runtimeContext?.currentTokenCount)
       ?? request?.currentTokenCount;
     const outcome = unchanged("no deferred maintenance work");
@@ -3855,20 +3892,6 @@ export class LcmContextEngine implements ContextEngine {
   ): Promise<number | undefined> {
     const sessionLabel = formatSessionLabel(params.sessionId, params.sessionKey);
     const legacyParams = asRecord(params.runtimeContext) ?? asRecord(params.legacyCompactionParams);
-    const defaultTokenBudget = 128_000;
-    const resolvedTokenBudget = this.resolveTokenBudget({
-      tokenBudget: params.tokenBudget,
-      runtimeSettings: params.runtimeSettings,
-      runtimeContext: params.runtimeContext,
-      legacyParams,
-    });
-    const tokenBudget = this.applyAssemblyBudgetCap(resolvedTokenBudget ?? defaultTokenBudget);
-    if (resolvedTokenBudget === undefined) {
-      this.deps.log.warn(
-        `[lcm] ${params.phase}: tokenBudget not provided; using default ${defaultTokenBudget}`,
-      );
-    }
-
     const conversation = await this.conversationStore.getConversationForSession({
       sessionId: params.sessionId,
       sessionKey: params.sessionKey,
@@ -3896,6 +3919,31 @@ export class LcmContextEngine implements ContextEngine {
         `[lcm] ${params.phase}: conversation lookup missed ${sessionLabel}`,
       );
       return undefined;
+    }
+
+    const defaultTokenBudget = 128_000;
+    const hostTokenBudget = this.resolveTokenBudget({
+      tokenBudget: params.tokenBudget,
+      runtimeSettings: params.runtimeSettings,
+      runtimeContext: params.runtimeContext,
+      legacyParams,
+    });
+    if (hostTokenBudget !== undefined) {
+      this.rememberHostTokenBudget(conversation.conversationId, hostTokenBudget);
+    }
+    const lastHostTokenBudget = hostTokenBudget === undefined
+      ? this.recallHostTokenBudget(conversation.conversationId)
+      : undefined;
+    const currentTokenBudget = hostTokenBudget ?? lastHostTokenBudget;
+    const tokenBudget = this.applyAssemblyBudgetCap(currentTokenBudget ?? defaultTokenBudget);
+    if (lastHostTokenBudget !== undefined) {
+      this.deps.log.debug(
+        `[lcm] ${params.phase}: tokenBudget not provided; using last host budget ${lastHostTokenBudget} conversation=${conversation.conversationId} ${sessionLabel} tokenBudget=${tokenBudget}`,
+      );
+    } else if (currentTokenBudget === undefined) {
+      this.deps.log.warn(
+        `[lcm] ${params.phase}: tokenBudget not provided; using default ${defaultTokenBudget}`,
+      );
     }
 
     const recordCompactionRetry = async (
@@ -4022,7 +4070,7 @@ export class LcmContextEngine implements ContextEngine {
           sessionId: params.sessionId,
           sessionKey: params.sessionKey,
           tokenBudget,
-          currentTokenBudget: resolvedTokenBudget !== undefined ? tokenBudget : undefined,
+          currentTokenBudget: currentTokenBudget !== undefined ? tokenBudget : undefined,
           currentTokenCount: observedCurrentTokenCount,
           runtimeSettings: params.runtimeSettings,
           reason: "threshold",
@@ -4579,12 +4627,16 @@ export class LcmContextEngine implements ContextEngine {
         }
       }
 
+      const hostTokenBudget = this.resolveTokenBudget({
+        tokenBudget: params.tokenBudget,
+        runtimeSettings: params.runtimeSettings,
+        runtimeContext: params.runtimeContext,
+      });
+      if (hostTokenBudget !== undefined) {
+        this.rememberHostTokenBudget(conversation.conversationId, hostTokenBudget);
+      }
       const tokenBudget = this.applyAssemblyBudgetCap(
-        typeof params.tokenBudget === "number" &&
-        Number.isFinite(params.tokenBudget) &&
-        params.tokenBudget > 0
-          ? Math.floor(params.tokenBudget)
-          : 128_000,
+        this.normalizeObservedTokenCount(params.tokenBudget) ?? 128_000,
       );
       const resolvedContextThreshold = this.contextThresholdResolver.resolve({
         sessionKey: params.sessionKey,
