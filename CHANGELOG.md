@@ -2,6 +2,8 @@
 
 ## 1.3.0
 
+<!-- release-rollback-version: 1.2.0 -->
+
 ### Minor Changes
 
 - [#1223](https://github.com/Martian-Engineering/lossless-claw/pull/1223) [`e10491d`](https://github.com/Martian-Engineering/lossless-claw/commit/e10491d33ad97fd2e9a8e9e3a966cf2a45c56370) Thanks [@TheAngryPit](https://github.com/TheAngryPit)! - Add explicit Codex rollout input to the existing session migration CLI, preserving available source history and provenance without model-backed re-extraction.
