@@ -642,7 +642,7 @@ Why it matters:
 
 Hard ceiling for assembled LCM token budget.
 
-This is a ceiling, not a fallback or a model-window declaration. Deferred maintenance uses a valid current host `runtimeSettings.limits.promptTokenBudget`, then `runtimeContext.tokenBudget`, before a queued request or the conservative 128,000-token default. A direct lifecycle budget and host settings combine using the smaller current allowance. These optional fields use the existing OpenClaw 2026.9.2 contract, so absent host policy retains conservative behavior. A current allowance supersedes an older debt budget; absent current authority, maintenance retains the stricter recorded/request-or-default budget. Smaller current allowances and this cap still apply. No model-name inference or cross-engine allowance cache is used.
+This is a ceiling, not a fallback or a model-window declaration. Deferred maintenance and post-turn (`afterTurn`/`commitTurn`) evaluation use a valid current host `runtimeSettings.limits.promptTokenBudget`, then `runtimeContext.tokenBudget`, then the latest host allowance the engine saw for the conversation (such as the last `assemble()` budget), before a queued request or the conservative 128,000-token default. A direct lifecycle budget and host settings combine using the smaller current allowance. These optional fields use the existing OpenClaw 2026.9.2 contract, so absent host policy retains conservative behavior. A current or remembered allowance supersedes an older debt budget; absent both, maintenance retains the stricter recorded/request-or-default budget. Smaller current allowances and this cap still apply. The remembered allowance is in-memory per engine; no model-name inference or cross-engine allowance cache is used.
 
 Why it matters:
 
