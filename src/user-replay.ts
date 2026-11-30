@@ -25,6 +25,13 @@ function replaySignatureOf(message: AgentMessage): string {
  * Observe the replay identity carried by a transcript user message. Entries
  * without a key observe '' for both fields so they are never restored.
  */
+/** OpenClaw's per-turn runtime context, which belongs to the user message before it. */
+export function isRuntimeContextCarrier(message: AgentMessage): boolean {
+  const details = Reflect.get(message, "details");
+  return message.role === "custom" && Reflect.get(message, "customType") === "openclaw.runtime-context" &&
+    !!details && details.runtimeContextCarrier === true && details.source === "openclaw-runtime-context";
+}
+
 export function observeUserReplayIdentity(message: AgentMessage): UserReplayIdentity {
   const key = Reflect.get(message, "idempotencyKey");
   return typeof key === "string" && key
@@ -77,9 +84,7 @@ export function restoreRawUserReplay(
     const replay = [restored];
     for (let next = index! + 1; next < live.length; next++) {
       const carrier = live[next]!;
-      const details = Reflect.get(carrier, "details");
-      if (carrier.role !== "custom" || Reflect.get(carrier, "customType") !== "openclaw.runtime-context" ||
-          !details || details.runtimeContextCarrier !== true || details.source !== "openclaw-runtime-context") break;
+      if (!isRuntimeContextCarrier(carrier)) break;
       replay.push(carrier);
       carrierParents.set(carrier, restored);
     }
