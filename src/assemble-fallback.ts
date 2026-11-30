@@ -21,6 +21,7 @@ import {
   extractToolResultIdForPairing,
 } from "./tool-pairing.js";
 import { sanitizeToolUseResultPairing } from "./transcript-repair.js";
+import { isRuntimeContextCarrier } from "./user-replay.js";
 
 /** Recognize tool exchange rows without interpreting ordinary assistant text. */
 function isToolExchangeMessage(message: AgentMessage): boolean {
@@ -71,6 +72,8 @@ function buildProviderValidSuffix(params: {
   messages: AgentMessage[];
   retainedStartIndex: number;
   preserveSubstantiveAssistantTail?: boolean;
+  /** Keep a recovered user's runtime context carriers. Only for callers that remeasure the result. */
+  keepRecoveredUserCarriers?: boolean;
 }): AgentMessage[] {
   if (params.messages.length === 0 || params.retainedStartIndex >= params.messages.length) {
     return [];
@@ -107,6 +110,11 @@ function buildProviderValidSuffix(params: {
     for (let index = earliestRetainedIndex - 1; index >= 0; index -= 1) {
       if (toRuntimeRoleForTokenEstimate(params.messages[index]!.role) === "user") {
         retainedIndexes.add(index);
+        // The recovered user's runtime context carriers travel with it.
+        for (let next = index + 1; params.keepRecoveredUserCarriers && next < earliestRetainedIndex &&
+          isRuntimeContextCarrier(params.messages[next]!); next += 1) {
+          retainedIndexes.add(next);
+        }
         break;
       }
     }
@@ -351,7 +359,7 @@ export function clampMessagesToSerializedBudget(params: {
   // Keep the newest suffix that fits (always at least one message), or the
   // stable live window, then recover any tool-pair partners displaced by the
   // budget boundary.
-  const selectSuffix = (candidates: AgentMessage[], budget: number): AgentMessage[] => {
+  const selectSuffix = (candidates: AgentMessage[], budget: number, keepRecoveredUserCarriers = false): AgentMessage[] => {
     let kept = 0;
     let tokens = 0;
     for (let index = candidates.length - 1; index >= 0; index -= 1) {
@@ -366,6 +374,7 @@ export function clampMessagesToSerializedBudget(params: {
       messages: candidates,
       retainedStartIndex: candidates.length - kept,
       preserveSubstantiveAssistantTail: params.preserveSubstantiveAssistantTail,
+      keepRecoveredUserCarriers,
     });
   };
 
@@ -393,7 +402,8 @@ export function clampMessagesToSerializedBudget(params: {
     const tailSource = messages.slice(Math.max(0, pinnedCount - 1));
     const lastPin = pinnedCount > 0 ? messages[pinnedCount - 1] : undefined;
     const stripOptions = { preserveSubstantiveAssistantTail: params.preserveSubstantiveAssistantTail };
-    const minimalTail = pinnedCount > 0 ? selectSuffix(tailSource, 0) : [];
+    // Pinned candidates are remeasured below, so their tails may keep a recovered user's carriers.
+    const minimalTail = pinnedCount > 0 ? selectSuffix(tailSource, 0, true) : [];
     let pinTokens = estimateSerializedMessagesTokens(messages.slice(0, pinnedCount));
     for (let dropped = 0; dropped < pinnedCount && !providerValidKept; dropped += 1) {
       if (dropped > 0) {
@@ -403,7 +413,7 @@ export function clampMessagesToSerializedBudget(params: {
       // Tool-pair recovery can pull an old, large call into the tail and
       // overshoot; then keep the minimal valid tail rather than drop a pin.
       // No search between the two tail sizes; add one if minimal tails prove too short.
-      for (const tail of [selectSuffix(tailSource, targetTokens - pinTokens), minimalTail]) {
+      for (const tail of [selectSuffix(tailSource, targetTokens - pinTokens, true), minimalTail]) {
         const candidate = tail[0] === lastPin ? [...pins.slice(0, -1), ...tail] : [...pins, ...tail];
         if (
           stripTrailingAssistantPrefill(candidate, stripOptions).length > pins.length &&
