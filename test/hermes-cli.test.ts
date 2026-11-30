@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from "node:buffer";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -52,3 +53,35 @@ it("dry-runs, imports all 260 records, safely replays and rejects changed histor
     expect(destination.prepare("SELECT content FROM messages ORDER BY seq LIMIT 1").get()?.content).toBe("EARLYCANARY");
   } finally { destination.close(); }
 });
+
+
+it("streams an aggregate larger than V8's string ceiling within a 128 MiB heap", () => {
+  const large = join(root, "oversized.db");
+  const target = join(root, "oversized-lcm.db");
+  const db = new DatabaseSync(large);
+  db.exec(readFileSync(new URL("./fixtures/hermes-schema.sql", import.meta.url), "utf8"));
+  db.exec("INSERT INTO sessions(id,source,started_at) VALUES ('selected','cli',1000); BEGIN");
+  const payload = "x".repeat(800_000);
+  const count = Math.ceil(bufferConstants.MAX_STRING_LENGTH / payload.length) + 1;
+  const insert = db.prepare("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected',?,?,1001)");
+  insert.run("user", "synthetic");
+  for (let i = 0; i < count; i++) insert.run("system", payload);
+  db.exec("COMMIT"); db.close();
+  expect(count * payload.length).toBeGreaterThan(bufferConstants.MAX_STRING_LENGTH);
+  const input = args.map((arg) => arg === file ? large : arg === dbPath ? target : arg);
+  const runBounded = (extra: string[]) => spawnSync(process.execPath, ["--max-old-space-size=128", cli, ...input, ...extra], { encoding: "utf8", timeout: 120_000 });
+  const dry = runBounded([]);
+  expect(dry.status).toBe(0);
+  expect(JSON.parse(dry.stdout).files[0]).toMatchObject({ candidateMessages: 1, externalizedValues: 0, truncatedValues: 0 });
+  expect(existsSync(target)).toBe(false);
+  const applied = runBounded(["--apply"]);
+  expect(applied.status).toBe(0);
+  expect(JSON.parse(applied.stdout).importedMessages).toBe(1);
+  const destination = new DatabaseSync(target, { readOnly: true });
+  try {
+    expect(destination.prepare("SELECT count(*) AS n FROM message_parts WHERE json_extract(metadata, '$.hermesArchive') IS NOT NULL").get()?.n).toBe(count);
+  } finally { destination.close(); }
+  const replay = runBounded(["--apply"]);
+  expect(replay.status).toBe(0);
+  expect(JSON.parse(replay.stdout).importedMessages).toBe(0);
+}, 300_000);

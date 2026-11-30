@@ -1,10 +1,13 @@
+import { createHash } from "node:crypto";
+import { extractFileIdsFromContent } from "../src/large-files.js";
+import { SummaryStore } from "../src/store/summary-store.js";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runSessionMigration } from "../src/migrate-sessions.js";
-import { readHermesTranscript } from "../src/hermes-transcript.js";
+import { HERMES_INLINE_BYTES, hermesPrefixHash, iterateHermesRows, iterateHermesMessages, readHermesTranscript } from "../src/hermes-transcript.js";
 import { closeLcmConnection, createLcmDatabaseConnection } from "../src/db/connection.js";
 import { ConversationStore } from "../src/store/conversation-store.js";
 
@@ -107,7 +110,8 @@ describe("Hermes selected-session import", () => {
     const db = new DatabaseSync(f.file);
     db.exec("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected','system','archive append',1005)"); db.close();
     expect((await runSessionMigration({ ...f.options, apply: true })).files[0].status).toBe("up-to-date");
-    expect(JSON.parse(String(query(f.dbPath, "SELECT metadata FROM message_parts ORDER BY ordinal LIMIT 1")[0].metadata)).hermesSource.archivedRecords.length).toBe(4);
+    expect(JSON.parse(String(query(f.dbPath, "SELECT metadata FROM message_parts ORDER BY ordinal LIMIT 1")[0].metadata)).hermesSource.archivalRowCount).toBe(4);
+    expect(query(f.dbPath, "SELECT metadata FROM message_parts WHERE json_extract(metadata, '$.hermesArchive') IS NOT NULL").length).toBe(4);
   });
 
   it("rejects source/destination aliasing before any schema or backup writes", async () => {
@@ -151,9 +155,9 @@ describe("Hermes selected-session import", () => {
     f.db.close();
     const source = readHermesTranscript(f.file, "selected");
     expect(source.session.source).toBe("cli\0origin");
-    expect(source.messages[0].row).toMatchObject({ content, reasoning,
+    expect([...iterateHermesMessages(source)][0].row).toMatchObject({ content, reasoning,
       display_identity: { encoding: "base64", data: "AP8=" } });
-    expect(source.messages[0].message.content).toEqual([{ type: "text", text: "structured snowman ☃" }]);
+    expect([...iterateHermesMessages(source)][0].message.content).toEqual([{ type: "text", text: "structured snowman ☃" }]);
     expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(1);
     expect(query(f.dbPath, "SELECT content FROM messages")[0].content).toBe("structured snowman ☃");
     const metadata = JSON.parse(String(query(f.dbPath, "SELECT metadata FROM message_parts ORDER BY ordinal LIMIT 1")[0].metadata));
@@ -214,5 +218,67 @@ describe("Hermes selected-session import", () => {
   ])("validates explicit single-source options before discovery: %j", async (overrides) => {
     await expect(runSessionMigration({ sourceFormat: "hermes", files: ["missing"], hermesSessionId: "selected",
       sessionId: "target", sessionKey: "key", ...overrides })).rejects.toThrow();
+  });
+});
+
+
+describe("bounded Hermes persistence", () => {
+  it("keeps the exact v1 JSON prefix digest without serializing a session", () => {
+    const f = fixture(); f.db.close();
+    const source = readHermesTranscript(f.file, "selected");
+    const rows = [...iterateHermesRows(f.file, "selected")];
+    const expected = createHash("sha256").update(JSON.stringify({ session: source.session, rows })).digest("hex");
+    expect(source.hash).toBe(expected);
+    expect(hermesPrefixHash(source, rows.length)).toBe(expected);
+    expect(hermesPrefixHash(source, 0)).toBe(createHash("sha256").update(JSON.stringify({ session: source.session, rows: [] })).digest("hex"));
+  });
+
+  it("externalizes oversized TEXT, tool JSON and archival BLOB without truncating original bytes", async () => {
+    const f = fixture();
+    const text = "\ufeff\0json:" + JSON.stringify([{ type: "text", text: "☃𐐀".repeat(Math.ceil(HERMES_INLINE_BYTES / 7) + 1) }]);
+    const calls = JSON.stringify([{ id: "large-call", type: "function", function: { name: "synthetic", arguments: "x".repeat(HERMES_INLINE_BYTES + 1) } }]);
+    const blob = Buffer.alloc(HERMES_INLINE_BYTES + 1, 255);
+    f.db.prepare("UPDATE messages SET content=?,tool_calls=? WHERE session_id='selected'").run(text, calls);
+    f.db.prepare("INSERT INTO messages(session_id,role,content,timestamp,display_identity) VALUES ('selected','system','archive',1002,?)").run(blob);
+    f.db.close();
+    const source = readHermesTranscript(f.file, "selected");
+    const originalRows = [...iterateHermesRows(f.file, "selected")].map((row) => row.role === "user"
+      ? { ...row, content: text, tool_calls: calls }
+      : { ...row, display_identity: { encoding: "base64", data: blob.toString("base64") } });
+    expect(source.hash).toBe(createHash("sha256").update(JSON.stringify({ session: source.session, rows: originalRows })).digest("hex"));
+    const dry = await runSessionMigration(f.options);
+    expect(dry.files[0]).toMatchObject({ status: "would-import", candidateMessages: 1, externalizedValues: 3, truncatedValues: 0 });
+    expect(existsSync(join(f.root, "lcm-files"))).toBe(false);
+    const result = await runSessionMigration({ ...f.options, apply: true });
+    expect(result.files[0]).toMatchObject({ status: "imported", externalizedValues: 3, truncatedValues: 0 });
+    const files = query(f.dbPath, "SELECT file_name, storage_uri, byte_size FROM large_files");
+    expect(files.length).toBe(3);
+    for (const item of files) {
+      const expected = item.file_name === "Hermes-content" ? Buffer.from(text) : item.file_name === "Hermes-tool_calls" ? Buffer.from(calls) : blob;
+      expect(readFileSync(String(item.storage_uri)).equals(expected)).toBe(true);
+      expect(item.byte_size).toBe(expected.length);
+    }
+    const projected = String(query(f.dbPath, "SELECT content FROM messages")[0].content);
+    expect(extractFileIdsFromContent(projected).length).toBe(2);
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(0);
+    expect(query(f.dbPath, "SELECT count(*) AS n FROM large_files")[0].n).toBe(3);
+    const db = new DatabaseSync(f.file);
+    db.prepare("UPDATE messages SET content=? WHERE session_id='selected' AND role='user'").run(text + "changed"); db.close();
+    expect((await runSessionMigration({ ...f.options, apply: true })).errorFiles).toBe(1);
+  }, 30_000);
+
+  it("retains and verifies external files after a rolled-back import and can retry", async () => {
+    const f = fixture();
+    const text = "x".repeat(HERMES_INLINE_BYTES + 1);
+    f.db.prepare("UPDATE messages SET content=? WHERE session_id='selected'").run(text); f.db.close();
+    const original = SummaryStore.prototype.insertLargeFile;
+    vi.spyOn(SummaryStore.prototype, "insertLargeFile").mockImplementationOnce(async function(this: SummaryStore, input) {
+      await original.call(this, input);
+      throw new Error("synthetic rollback");
+    });
+    expect((await runSessionMigration({ ...f.options, apply: true })).errorFiles).toBe(1);
+    expect(query(f.dbPath, "SELECT count(*) AS n FROM messages")[0].n).toBe(0);
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(1);
+    expect(query(f.dbPath, "SELECT count(*) AS n FROM large_files")[0].n).toBe(1);
   });
 });

@@ -161,6 +161,7 @@ function formatHumanSummary(result: Awaited<ReturnType<typeof runSessionMigratio
   for (const file of notableFiles) {
     const reason = file.reason ? ` (${file.reason})` : "";
     lines.push(`- ${file.status}${reason}: ${file.file}`);
+    if (file.externalizedValues !== undefined) lines.push(`  values: ${file.externalizedValues} externalized, ${file.truncatedValues ?? 0} truncated`);
     for (const warning of file.warnings) {
       lines.push(`  warning: ${warning}`);
     }
