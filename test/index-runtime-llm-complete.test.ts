@@ -522,6 +522,31 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
     }
   });
 
+  it.each(["length", "stop", "error"])("forwards the host stopReason %s on success", async (stopReason) => {
+    const runtimeLlmComplete = vi.fn().mockResolvedValue({ text: "summary text", stopReason });
+    const { api, getFactory, dbPath } = buildApi({ runtimeLlmComplete });
+    try {
+      const engine = getRegisteredEngine(api, getFactory);
+      const result = await engine.deps.complete({ model: "test", messages: [], maxTokens: 100 });
+      // summarize.ts reads stopReason to detect truncated output and provider failures.
+      expect(result.stopReason).toBe(stopReason);
+    } finally {
+      closeLcmConnection(dbPath);
+    }
+  });
+
+  it("omits stopReason when the host does not report one", async () => {
+    const runtimeLlmComplete = vi.fn().mockResolvedValue({ text: "summary text" });
+    const { api, getFactory, dbPath } = buildApi({ runtimeLlmComplete });
+    try {
+      const engine = getRegisteredEngine(api, getFactory);
+      const result = await engine.deps.complete({ model: "test", messages: [], maxTokens: 100 });
+      expect(result).not.toHaveProperty("stopReason");
+    } finally {
+      closeLcmConnection(dbPath);
+    }
+  });
+
   it.each([
     {
       name: "rate limit",
