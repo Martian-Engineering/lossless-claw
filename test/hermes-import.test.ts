@@ -262,7 +262,8 @@ describe("Hermes runtime read boundary", () => {
     const before = rawParts();
     expect(before.map((row) => row.metadata).join("").length).toBeGreaterThan(1_500_000);
     const sidecar = db.prepare("SELECT storage_uri FROM large_files WHERE file_name = 'Hermes-display_identity'").get();
-    expect(readFileSync(String(sidecar!.storage_uri))).toEqual(archivedBytes);
+    const sidecarPath = String(sidecar!.storage_uri);
+    expect(readFileSync(sidecarPath).equals(archivedBytes)).toBe(true);
 
     const hydrated = await store.getMessagesWithParts([user.messageId, empty.messageId, assistant.messageId, tool.messageId]);
     for (const [id, entry] of hydrated) expect(await store.getMessageParts(id)).toEqual(entry.parts);
@@ -292,7 +293,7 @@ describe("Hermes runtime read boundary", () => {
     });
     expect(filtered).toEqual([distinctMessage]);
     expect(rawParts()).toEqual(before);
-    expect(readFileSync(String(sidecar!.storage_uri))).toEqual(archivedBytes);
+    expect(readFileSync(sidecarPath).equals(archivedBytes)).toBe(true);
     closeLcmConnection(db);
 
     expect((await runSessionMigration({ ...f.options, apply: true })).files[0].status).toBe("up-to-date");
