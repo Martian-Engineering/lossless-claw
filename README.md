@@ -147,6 +147,57 @@ the CLI refuses to append old history after live messages or to merge a second
 Codex thread into that destination. This command does not run summarization or
 make model calls.
 
+One selected Hermes session can also be imported from a SQLite `state.db`:
+
+```bash
+lossless-claw-migrate-sessions \
+  --source-format hermes \
+  --file /path/to/state.db \
+  --hermes-session-id '<hermes-source-session-id>' \
+  --db /path/to/lcm.db \
+  --session-id '<openclaw-destination-session-id>' \
+  --session-key 'agent:main:<conversation>'
+```
+
+Hermes mode opens the source read-only and reads exactly that session, in stored
+row-id order (timestamps are epoch seconds). It accepts one `--file` and requires
+both destination binding flags; it does not discover other sessions or accept
+`--sessions-dir`, `--limit` or `--since`. Hidden or archived sessions are included
+when explicitly selected. Parent/compression-lineage sessions are not followed.
+Use a quiescent database or a consistent SQLite backup including committed WAL
+data; copying only the main file of an active WAL database can omit history.
+
+User, assistant and tool rows, including compacted originals, become searchable
+messages and structured parts. System/session-meta rows, compression summaries,
+rewound rows and proven identical compaction clones are retained as archival
+provenance rather than conversation turns. Original message columns (including
+reasoning/provider sidecars and binary display identities) are preserved in
+`message_parts.metadata.hermesSource`; archival rows have separate
+`hermesArchive` parts rather than a session-sized metadata array. Session system prompts and model config
+are not read or imported. Structured content uses Hermes's NUL-prefixed JSON
+encoding; ordinary JSON-looking text remains text. External media is not fetched.
+
+Hermes reads and hashes one row at a time, retaining only source IDs/hashes in
+preflight. TEXT/BLOB cells over 1 MiB use explicit LCM file references instead of
+unbounded inline strings; apply copies their complete original bytes in 64 KiB
+chunks into `lcm-files/<conversation>/` (or `LCM_LARGE_FILES_DIR`) and records them
+in `large_files`. These are not truncated: JSON/human reports count
+`externalizedValues` and `truncatedValues` (zero). Dry-run writes no destination
+or external files. Keep the large-file directory with the database when backing
+up or moving an applied import. A rolled-back import may retain unreferenced
+immutable files; retries verify/reuse them, never delete persisted bytes.
+
+Dry-run remains the default. `--apply` uses the existing destination backup and
+per-source transaction. Replay verifies a logical prefix of **all selected-session
+rows**, including archival rows, and immutable session identity metadata; it does
+not hash the whole SQLite file, so unrelated sessions and mutable session counters
+do not invalidate replay. Append-only history adds no duplicates. Rewritten or
+truncated accepted rows, changed source bindings, mixed native/imported
+destinations, and conflicting destination bindings fail closed. Run before the
+destination's first live LCM turn. Source ids are provenance, not native transcript
+anchors; native continuation still needs matching host-tail user/assistant text,
+as with Codex. No model calls, schema changes or new dependencies are involved.
+
 The default source format remains `openclaw`, so existing invocations keep
 their current behavior. Codex imports should still be run in dry-run mode and
 reviewed before adding `--apply`.
