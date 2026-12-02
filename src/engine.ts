@@ -779,6 +779,11 @@ export class LcmContextEngine implements ContextEngine {
     for (const name of ["bootstrap", "maintain", "ingest", "ingestBatch", "assemble", "compact", "afterTurn", "commitTurn", "handleBeforeReset", "handleSessionEnd"]) {
       const original = engine[name].bind(this);
       engine[name] = async (params: any) => {
+        // CLI capture-only hosts own assembly; do not open a repair admission or touch SQLite.
+        if (name === "assemble" && this.config.hostFallbackMode === "capture-only" &&
+            params.runtimeSettings?.executionHost?.id?.startsWith("cli:")) {
+          return { messages: [], estimatedTokens: 0 };
+        }
         const target = params.admission ?? params.sessionTarget ?? params;
         const sessionId = target.sessionId ?? params.sessionId;
         const storedKey = !target.sessionKey && sessionId && this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='conversations'").get()
@@ -4544,14 +4549,6 @@ export class LcmContextEngine implements ContextEngine {
     runtimeContext?: Record<string, unknown>;
     runtimeSettings?: ContextEngineRuntimeSettings;
   }): Promise<AssembleResult> {
-    if (
-      this.config.hostFallbackMode === "capture-only" &&
-      params.runtimeSettings?.executionHost?.id?.startsWith("cli:")
-    ) {
-      // CLI hosts own their history; the plugin wrapper still supplies memory instructions.
-      return { messages: [], estimatedTokens: 0 };
-    }
-
     let liveMessages = params.messages;
     // Return a new fallback array so the runtime hook treats this as assembled
     // context, and strip assistant prefill tails from fallback-only paths.
