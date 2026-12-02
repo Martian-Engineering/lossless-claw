@@ -221,6 +221,28 @@ it("replays canonical users and carriers after the host hydration window advance
     .toEqual(["bounded-1", "bounded-2", "bounded-3"]);
 });
 
+it("restores system-update carriers that follow the runtime-context carrier", () => {
+  const user = attachTranscriptEntryMeta({
+    role: "user", content: "hello", timestamp: 123, idempotencyKey: "turn-0",
+  } as AgentMessage, { entryId: "entry", parentId: null, timestamp: null });
+  const runtime = runtimeCarrier(0);
+  const systemUpdate = {
+    role: "custom", customType: "openclaw.system-update", display: false,
+    content: "system prompt updated",
+    details: { kind: "prompt-update", turnScoped: false },
+    timestamp: 124,
+  } as AgentMessage;
+  const other = { role: "custom", customType: "other.extension", display: false, content: "x" } as AgentMessage;
+  const assistant = { role: "assistant", content: [{ type: "text", text: "hi" }], timestamp: 125 } as AgentMessage;
+  const identities = identitiesOf([{ entryId: "entry", message: user }]);
+  const replay = restoreRawUserReplay([user, assistant], [user, runtime, systemUpdate, assistant], identities);
+  expect(replay.messages).toEqual([expect.objectContaining({ idempotencyKey: "turn-0" }), runtime, systemUpdate, assistant]);
+  expect(replay.carrierParents.get(systemUpdate)).toBe(replay.messages[0]);
+  // Unknown custom messages still end the carrier run.
+  expect(restoreRawUserReplay([user, assistant], [user, runtime, other, systemUpdate, assistant], identities).messages)
+    .toEqual([expect.objectContaining({ idempotencyKey: "turn-0" }), runtime, assistant]);
+});
+
 it("does not restore canonical carriers onto changed or unanchored content", () => {
   const source = { role: "user", content: "original", timestamp: 123 } as AgentMessage;
   const anchored = attachTranscriptEntryMeta({ ...source }, { entryId: "entry", parentId: null, timestamp: null });
