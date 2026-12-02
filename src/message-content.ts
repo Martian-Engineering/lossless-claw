@@ -8,7 +8,7 @@ import { estimateTokens } from "./estimate-tokens.js";
 import type { AgentMessage } from "./openclaw-bridge.js";
 import type { CreateMessagePartInput, MessagePartRecord, MessagePartType } from "./store/conversation-store.js";
 import { estimateContentTokensForRole, toRuntimeRoleForTokenEstimate } from "./token-accounting.js";
-import { safeBoolean, safeString, toJson } from "./value-utils.js";
+import { asRecord, safeBoolean, safeString, toJson } from "./value-utils.js";
 import { join } from "node:path";
 
 export function appendTextValue(value: unknown, out: string[]): void {
@@ -219,14 +219,30 @@ export function extractInputProvenanceMetadata(
   };
 }
 
-/** Return whether an assistant message contains visible text or replayable tool-call structure. */
-export function hasSubstantiveAssistantContent(message: AgentMessage): boolean {
+function hasWrittenTextOrToolCall(message: AgentMessage): boolean {
   const record = message as unknown as Record<string, unknown>;
   if (Array.isArray(record.tool_calls) && record.tool_calls.length > 0) {
     return true;
   }
   const text = extractStructuredText(record.content);
   return Boolean(text?.trim()) || hasToolCallRawBlock(record.content);
+}
+
+function readSpokenReply(message: AgentMessage): string | undefined {
+  if (message.role !== "assistant" || !("openclawDelivery" in message)) return undefined;
+  const speech = safeString(asRecord(asRecord(message.openclawDelivery)?.tts)?.text);
+  return speech?.trim() ? speech : undefined;
+}
+
+export function hasSubstantiveAssistantContent(message: AgentMessage): boolean {
+  return hasWrittenTextOrToolCall(message) || readSpokenReply(message) !== undefined;
+}
+
+/** OpenClaw keeps voice-only answers outside the displayed transcript text. */
+function projectSpokenReplyForStorage(message: AgentMessage): AgentMessage {
+  const speech = readSpokenReply(message);
+  if (!speech || !Array.isArray(message.content) || hasWrittenTextOrToolCall(message)) return message;
+  return { ...message, content: [...message.content, { type: "text", text: speech }] };
 }
 
 export function looksLikeJsonPayload(value: string): boolean {
@@ -617,7 +633,8 @@ export function buildMessageParts(params: {
   message: AgentMessage;
   fallbackContent: string;
 }): import("./store/conversation-store.js").CreateMessagePartInput[] {
-  const { sessionId, message, fallbackContent } = params;
+  const { sessionId, fallbackContent } = params;
+  const message = projectSpokenReplyForStorage(params.message);
   const role = typeof message.role === "string" ? message.role : "unknown";
   const topLevel = message as unknown as Record<string, unknown>;
   const topLevelToolCallId =
@@ -875,7 +892,8 @@ export const OPENCLAW_RUNTIME_CONTEXT_SENTINEL =
 /**
  * Normalize AgentMessage variants into the storage shape used by LCM.
  */
-export function toStoredMessageIdentity(message: AgentMessage): Pick<StoredMessage, "role" | "content"> {
+export function toStoredMessageIdentity(source: AgentMessage): Pick<StoredMessage, "role" | "content"> {
+  const message = projectSpokenReplyForStorage(source);
   const content =
     "content" in message
       ? extractMessageContent(message.content)
