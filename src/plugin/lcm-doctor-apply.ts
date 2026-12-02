@@ -162,7 +162,7 @@ async function applyScopedDoctorRepairUnlocked(params: Parameters<typeof applySc
       const unavailable = await withExclusiveDatabaseLock(
         params.db,
         { timeoutMs: DOCTOR_APPLY_DATABASE_LOCK_TIMEOUT_MS },
-        () => {
+        async () => {
           if (params.db.isTransaction) {
             return {
               kind: "unavailable" as const,
@@ -171,7 +171,7 @@ async function applyScopedDoctorRepairUnlocked(params: Parameters<typeof applySc
             };
           }
 
-          const createdBackupPath = createLcmDatabaseBackup(params.db, {
+          const createdBackupPath = await createLcmDatabaseBackup(params.db, {
             databasePath: params.config.databasePath,
             label: "scoped-doctor-repair",
           });
@@ -182,6 +182,13 @@ async function applyScopedDoctorRepairUnlocked(params: Parameters<typeof applySc
             };
           }
           backupPath = createdBackupPath;
+          if (params.db.isTransaction) {
+            return {
+              kind: "unavailable" as const,
+              reason:
+                "Lossless Claw wrote the doctor apply backup, but the shared database connection entered another transaction meanwhile.",
+            };
+          }
 
           params.db.exec("BEGIN IMMEDIATE");
           try {

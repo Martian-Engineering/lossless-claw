@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { digest, repairState, type RepairPlan } from "../gap-repair.js";
-import { normalizeMessageContentForFullTextIndex } from "../store/conversation-store.js";
+import { normalizeMessageContentForFullTextIndex } from "../store/message-fts-content.js";
 
 type Row = Record<string, any>;
 function insert(db: DatabaseSync, table: string, row: Row) {
