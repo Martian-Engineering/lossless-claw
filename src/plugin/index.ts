@@ -43,6 +43,7 @@ import type {
   VisibleSessionTranscriptMessageEntry,
 } from "../types.js";
 import { listConfiguredAgentIds, normalizeAgentId } from "./openclaw-agent-ids.js";
+import { loadCanonicalReplayReader } from "./canonical-replay.js";
 
 const MIN_CONTEXT_ENGINE_OPENCLAW_VERSION = "2026.9.2";
 
@@ -659,6 +660,9 @@ function extractErrorStatusCode(value: unknown, depth = 0): number | undefined {
 /** OpenClaw's stable `runtime.llm.complete` error code for reload/retirement refusals. */
 const HOST_RUNTIME_LIFECYCLE_ERROR_CODE = "LLM_RUNTIME_LIFECYCLE";
 
+/** Reported when the host resolves a completion with `stopReason: "aborted"`. */
+const HOST_ABORTED_COMPLETION_MESSAGE = "runtime.llm.complete was aborted by the host";
+
 const HOST_RUNTIME_LIFECYCLE_MESSAGES = new Set([
   "Async work scope is closed",
   "Plugin inventory has retired; begin a new plugin operation.",
@@ -670,12 +674,24 @@ const HOST_RUNTIME_LIFECYCLE_MESSAGES = new Set([
  * publish `LLM_RUNTIME_LIFECYCLE` classify their own refusals. Older hosts throw
  * uncoded errors: model-runtime reload admission refusals carry `admissionBlocked`,
  * possibly under a wrapper's cause chain, and the exact messages cover the rest.
+ * Host cancellation surfaces as a thrown `AbortError` or (once the provider
+ * request started) as a result with `stopReason: "aborted"`.
  */
 function isHostRuntimeLifecycleRejection(error: unknown): boolean {
   if (isRecord(error) && error.code === HOST_RUNTIME_LIFECYCLE_ERROR_CODE) {
     return true;
   }
   if (HOST_RUNTIME_LIFECYCLE_MESSAGES.has(describeLogError(error))) {
+    return true;
+  }
+  // Lossless never passes its own signal to runtime.llm.complete, so a
+  // top-level AbortError comes from the host canceling the call (for example
+  // deferred maintenance yielding to a foreground turn or reaching its time
+  // budget). That is cancellation, not a provider failure: leave the work for
+  // a later pass instead of writing a truncation fallback summary. An
+  // AbortError nested as the cause of another error is not trusted: a
+  // provider client can abort its own request and report a failure.
+  if (isRecord(error) && error.name === "AbortError") {
     return true;
   }
   let current: unknown = error;
@@ -1396,6 +1412,7 @@ function createLcmDependencies(
       const modelRef = runtimeModelOverride?.modelRef.trim();
       const runtimeLlm = runtimeLlmComplete ?? getRuntimeLlm(api)?.complete;
       const isBoundRuntimeLlm = !!runtimeLlmComplete;
+      const effectiveReasoning = reasoning?.trim() || reasoningIfSupported?.trim();
       const requestMetadata = {
         request_provider: providerId ?? "(runtime)",
         request_model: modelId || "(runtime)",
@@ -1433,8 +1450,22 @@ function createLcmDependencies(
           // agentId. Plugin-wide api.runtime.llm.complete is gateway-scoped and rejects
           // target-agent overrides unless OpenClaw is explicitly configured otherwise.
           ...(isBoundRuntimeLlm && agentId?.trim() ? { agentId: agentId.trim() } : {}),
-          ...(reasoning !== undefined ? { reasoning } : {}),
+          ...(effectiveReasoning ? { reasoning: effectiveReasoning } : {}),
         });
+        // Hosts that report stopReason resolve a mid-request cancellation
+        // instead of throwing; classify it like the thrown AbortError.
+        if (result.stopReason === "aborted") {
+          return {
+            content: [],
+            error: { kind: "runtime_lifecycle", message: HOST_ABORTED_COMPLETION_MESSAGE },
+            provider: result.provider,
+            model: result.model,
+            agentId: result.agentId,
+            usage: result.usage,
+            audit: result.audit,
+            ...requestMetadata,
+          };
+        }
         const text = typeof result.text === "string" ? result.text : "";
         return {
           content: text ? [{ type: "text", text }] : [],
@@ -1546,6 +1577,10 @@ function createLcmDependencies(
     readLatestAssistantReply,
     resolveAgentDir: () => api.resolvePath("."),
 
+    readSessionTranscriptReplayGroups: async (params) => {
+      const read = await loadCanonicalReplayReader();
+      return read ? await read(params) : undefined;
+    },
     readVisibleSessionTranscriptMessageEntries: async (target) => {
       const read = await loadSessionTranscriptRuntimeFunction(
         "readVisibleSessionTranscriptMessageEntries",
@@ -1951,6 +1986,7 @@ const lcmPlugin = {
       }
       unbindExpansionGrants?.();
       unbindExpansionGrants = null;
+      await lcm?.closeSearchWorker();
       if (database) {
         closeLcmConnection(database);
         database = null;

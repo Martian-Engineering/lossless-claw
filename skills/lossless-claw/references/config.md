@@ -118,16 +118,16 @@ Good starting range:
 
 ### `freshTailMaxTokens`
 
-Optional token cap for the protected fresh tail.
+Token cap for the protected fresh tail. When unset, the tail is capped at 25% of the call's token budget while always keeping the newest 8 messages; an explicit value replaces that default.
 
 Why it matters:
 
-- Prevents a few huge tool results from making the "fresh" suffix effectively uncompactable.
+- Prevents a few huge tool results, or a 64-message tail of tool exchanges, from making the "fresh" suffix effectively uncompactable.
 - Routine compaction preserves the newest user and its following suffix even above the cap. Forced budget recovery may summarize older complete tool groups, as described above.
 
 Good starting range:
 
-- Leave unset unless large tool outputs are forcing avoidable cost or overflow.
+- Leave unset to use the budget-relative default; set a fixed value only when a deployment needs a specific tail size.
 - Start around `12000` to `32000` when you want a softer, size-aware fresh tail.
 
 ### `promptAwareEviction`
@@ -642,13 +642,13 @@ Why it matters:
 
 Default: `128000` | Env: `LCM_DEFAULT_TOKEN_BUDGET`
 
-Positive-integer fallback used only when no caller allowance is available. Applies to assembly (including error clamping), post-turn checks, deferred maintenance, and command helpers. Explicit smaller host budgets, queued allowances, stricter recorded debt and `maxAssemblyTokenBudget` still apply. Invalid values fall back to the plugin setting or built-in default. Set only to a budget supported by every affected model; this is not a model-context-window declaration.
+Positive-integer fallback used only when no caller allowance is available. Applies to assembly (including error clamping), post-turn checks, deferred maintenance, and command helpers. Current allowances, remembered post-turn/maintenance allowances, queued requests, stricter recorded debt and `maxAssemblyTokenBudget` still apply. Invalid values fall back to the plugin setting or built-in default. Set only to a budget supported by every affected model; this is not a model-context-window declaration.
 
 ### `maxAssemblyTokenBudget`
 
 Hard ceiling for assembled LCM token budget.
 
-This is a ceiling, not a fallback or a model-window declaration. Deferred maintenance uses a valid current host `runtimeSettings.limits.promptTokenBudget`, then `runtimeContext.tokenBudget`, before a queued request or the configured `defaultTokenBudget` (128,000 tokens by default). A direct lifecycle budget and host settings combine using the smaller current allowance. These optional fields use the existing OpenClaw 2026.9.2 contract, so absent host policy retains conservative behavior. A current allowance supersedes an older debt budget; absent current authority, maintenance retains the stricter recorded/request-or-default budget. Smaller current allowances and this cap still apply. No model-name inference or cross-engine allowance cache is used.
+This is a ceiling, not a fallback or a model-window declaration. Deferred maintenance and post-turn (`afterTurn`/`commitTurn`) evaluation use a valid current host `runtimeSettings.limits.promptTokenBudget`, then `runtimeContext.tokenBudget`, then the latest host allowance the engine saw for the conversation (such as the last `assemble()` budget), before a queued request or the configured `defaultTokenBudget` (128,000 by default). A direct lifecycle budget and host settings combine using the smaller current allowance. These optional fields use the existing OpenClaw 2026.9.2 contract, so absent host policy retains conservative behavior. A current or remembered allowance supersedes an older debt budget; absent both, maintenance retains the stricter recorded/request-or-default budget. Smaller current allowances and this cap still apply. The remembered allowance is in-memory per engine; no model-name inference or cross-engine allowance cache is used.
 
 Why it matters:
 
