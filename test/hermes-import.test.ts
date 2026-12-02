@@ -10,6 +10,10 @@ import { runSessionMigration } from "../src/migrate-sessions.js";
 import { HERMES_INLINE_BYTES, hermesPrefixHash, iterateHermesRows, iterateHermesMessages, readHermesTranscript } from "../src/hermes-transcript.js";
 import { closeLcmConnection, createLcmDatabaseConnection } from "../src/db/connection.js";
 import { ConversationStore } from "../src/store/conversation-store.js";
+import { ContextAssembler } from "../src/assembler.js";
+import { resolveLeafSummaryMessageContent } from "../src/compaction.js";
+import { filterPersistedRawIdReplayBatch } from "../src/raw-id-replay-filter.js";
+import type { AgentMessage } from "../src/openclaw-bridge.js";
 
 const roots: string[] = [];
 function fixture() {
@@ -221,6 +225,84 @@ describe("Hermes selected-session import", () => {
   });
 });
 
+
+describe("Hermes runtime read boundary", () => {
+  it.each(["split", "inline"])("keeps %s archive data on disk and outside hydrated conversation parts", async (layout) => {
+    const f = fixture();
+    const text = "Readback ☃\0suffix";
+    const block = { type: "text" as const, id: "fixture-block", text };
+    f.db.prepare("UPDATE messages SET content=? WHERE session_id='selected'").run("\0json:" + JSON.stringify([block]));
+    f.db.exec("INSERT INTO messages(session_id,role,content,api_content,timestamp) VALUES ('selected','assistant',NULL,'archival description',1002)");
+    const calls = JSON.stringify([{ id: "fixture-call", type: "function", function: { name: "lookup", arguments: '{"number":7}' } }]);
+    f.db.prepare("INSERT INTO messages(session_id,role,tool_calls,reasoning_content,timestamp) VALUES ('selected','assistant',?,'Synthetic thinking',1003)").run(calls);
+    f.db.exec("INSERT INTO messages(session_id,role,content,tool_call_id,tool_name,timestamp) VALUES ('selected','tool','seven','fixture-call','lookup',1004)");
+    const archive = f.db.prepare("INSERT INTO messages(session_id,role,content,display_identity,timestamp) VALUES ('selected','system',?,?,?)");
+    const archivedBytes = Buffer.alloc(HERMES_INLINE_BYTES + 1, 23);
+    for (let i = 0; i < 24; i++) archive.run("A".repeat(64 * 1024), i === 0 ? archivedBytes : null, 1005 + i);
+    f.db.close();
+    expect((await runSessionMigration({ ...f.options, apply: true })).importedMessages).toBe(4);
+
+    const db = createLcmDatabaseConnection(f.dbPath);
+    const store = new ConversationStore(db);
+    const summaries = new SummaryStore(db);
+    const conversation = await store.getConversationBySessionKey(f.options.sessionKey);
+    const conversationId = conversation!.conversationId;
+    const [user, empty, assistant, tool] = await store.getMessages(conversationId);
+    if (layout === "inline") {
+      // Construct the legacy storage layout in this disposable destination.
+      db.prepare(
+        "UPDATE message_parts SET metadata = json_set(metadata, '$.hermesSource.archivedRecords', " +
+        "json((SELECT json_group_array(json_extract(metadata, '$.hermesArchive.sourceRecord') ORDER BY ordinal) " +
+        "FROM message_parts WHERE substr(part_id, 1, 15) = 'hermes-archive:'))) " +
+        "WHERE message_id = ? AND ordinal = 0",
+      ).run(user.messageId);
+      db.exec("DELETE FROM message_parts WHERE substr(part_id, 1, 15) = 'hermes-archive:'");
+    }
+    const rawParts = () => db.prepare("SELECT *, hex(CAST(text_content AS BLOB)) AS text_hex FROM message_parts ORDER BY message_id, ordinal").all();
+    const before = rawParts();
+    expect(before.map((row) => row.metadata).join("").length).toBeGreaterThan(1_500_000);
+    const sidecar = db.prepare("SELECT storage_uri FROM large_files WHERE file_name = 'Hermes-display_identity'").get();
+    expect(readFileSync(String(sidecar!.storage_uri))).toEqual(archivedBytes);
+
+    const hydrated = await store.getMessagesWithParts([user.messageId, empty.messageId, assistant.messageId, tool.messageId]);
+    for (const [id, entry] of hydrated) expect(await store.getMessageParts(id)).toEqual(entry.parts);
+    expect(hydrated.get(user.messageId)?.parts.map((part) => part.ordinal)).toEqual([0]);
+    expect(hydrated.get(empty.messageId)?.parts).toEqual([]);
+    const visibleParts = [...hydrated.values()].flatMap(({ parts }) => parts);
+    expect(JSON.stringify(visibleParts).length).toBeLessThan(3_000);
+    expect(visibleParts.map((part) => part.metadata).join("")).not.toMatch(/hermesSource|hermesArchive/);
+    expect(JSON.parse(hydrated.get(user.messageId)!.parts[0].metadata!).raw).toEqual(block);
+    expect(hydrated.get(assistant.messageId)?.parts).toEqual([expect.objectContaining({ toolCallId: "fixture-call", toolName: "lookup" })]);
+    expect(await resolveLeafSummaryMessageContent(store, empty)).toBe("");
+
+    const assembled = await new ContextAssembler(store, summaries).assemble({ conversationId, tokenBudget: 10_000 });
+    expect(assembled.messages.map((message) => message.role)).toEqual(["user", "assistant", "toolResult"]);
+    expect(assembled.messages[0].content).toBe(text);
+    expect(JSON.stringify(assembled.messages[1])).toContain("fixture-call");
+    expect(JSON.stringify(assembled.messages[1])).toContain("Synthetic thinking");
+    expect(JSON.stringify(assembled.messages[2])).toContain("seven");
+
+    const replayMessage: AgentMessage = { role: "user", content: [block], timestamp: 1_001_000 };
+    const changedBlock = { ...block, text: "Distinct live text" };
+    const distinctMessage: AgentMessage = { ...replayMessage, content: [changedBlock] };
+    const filtered = await filterPersistedRawIdReplayBatch({
+      db, summaryStore: summaries, largeFilesDir: join(f.root, "lcm-files"),
+      log: { warn() {} }, sessionContext: f.options.sessionKey, conversationId,
+      sessionId: f.options.sessionId, messages: [replayMessage, distinctMessage],
+    });
+    expect(filtered).toEqual([distinctMessage]);
+    expect(rawParts()).toEqual(before);
+    expect(readFileSync(String(sidecar!.storage_uri))).toEqual(archivedBytes);
+    closeLcmConnection(db);
+
+    expect((await runSessionMigration({ ...f.options, apply: true })).files[0].status).toBe("up-to-date");
+    const wrongTarget = await runSessionMigration({ ...f.options, apply: true, sessionKey: "other-binding" });
+    expect(wrongTarget.files[0].reason).toBe("destination-binding-mismatch");
+    if (layout === "inline") {
+      expect(query(f.dbPath, "SELECT json_array_length(metadata,'$.hermesSource.archivedRecords') AS count FROM message_parts WHERE json_type(metadata,'$.hermesSource.archivedRecords')='array'")).toEqual([{ count: 24 }]);
+    }
+  });
+});
 
 describe("bounded Hermes persistence", () => {
   it("keeps the exact v1 JSON prefix digest without serializing a session", () => {
