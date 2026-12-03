@@ -1542,6 +1542,8 @@ export class CompactionEngine {
           ...(input.allowCurrentTurnCompaction ? { allowCurrentTurnCompaction: true } : {}),
           conversationId,
           tokenBudget,
+          // Sweeps must size recovery protection and condensation against the same target.
+          stopAtTokens: targetTokens,
           contextThreshold: input.contextThreshold,
           ...(input.freshTailCount !== undefined
             ? { freshTailCount: input.freshTailCount }
