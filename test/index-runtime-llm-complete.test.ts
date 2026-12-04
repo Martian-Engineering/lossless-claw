@@ -232,6 +232,7 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
     { reasoning: "high", reasoningIfSupported: "low", expected: "high" },
     { reasoning: " high ", reasoningIfSupported: " low ", expected: "high" },
     { reasoning: " ", reasoningIfSupported: " low ", expected: "low" },
+    { reasoning: undefined, reasoningIfSupported: "off", expected: "off" },
     { reasoning: undefined, reasoningIfSupported: undefined, expected: undefined },
     { reasoning: " ", reasoningIfSupported: " ", expected: undefined },
   ])("forwards effective reasoning to the host: %j", async ({ reasoning, reasoningIfSupported, expected }) => {
