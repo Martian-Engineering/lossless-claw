@@ -488,15 +488,40 @@ async function runDelegatedQueryAttempt(
       cleanup: "partial",
     };
   } finally {
-    // The host-owned deletion path cancels active child work before removing its session.
-    // Cleanup may use only the headroom left before the total tool deadline.
+    // A timed-out wait does not mean the child is terminal. Deleting that session while its
+    // run is still active aborts the harness before its trajectory cleanup can finish. Spend
+    // the reserved cleanup headroom observing the exact run, and delete only after it settles.
+    let mayDeleteSession = true;
+    if (grantCreated && timedOut && runId) {
+      const settleTimeoutMs = remainingDeadlineMs(
+        params.deadline.totalDeadlineMs,
+        performance.now(),
+      );
+      if (settleTimeoutMs <= 0) {
+        mayDeleteSession = false;
+      } else {
+        try {
+          const settled = (await params.deps.callGateway({
+            method: "agent.wait",
+            params: { runId, timeoutMs: settleTimeoutMs },
+            timeoutMs: settleTimeoutMs,
+          })) as { status?: string };
+          mayDeleteSession = settled.status === "ok" || settled.status === "error";
+        } catch {
+          mayDeleteSession = false;
+        }
+      }
+    }
+
+    // Cleanup may use only the headroom left before the total tool deadline. When the child is
+    // still active, leave its session for host lifecycle cleanup rather than aborting the run.
     const cleanupTimeoutMs = remainingDeadlineMs(
       params.deadline.totalDeadlineMs,
       performance.now(),
     );
     if (!grantCreated) {
       sessionCleanupComplete = true;
-    } else if (cleanupTimeoutMs > 0) {
+    } else if (mayDeleteSession && cleanupTimeoutMs > 0) {
       try {
         await params.deps.callGateway({
           method: "sessions.delete",
