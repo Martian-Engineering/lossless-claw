@@ -1118,7 +1118,7 @@ describe("createLcmExpandQueryTool", () => {
     );
   });
 
-  it("returns timeout when delegated run exceeds 120 seconds", async () => {
+  it("returns timeout without deleting a delegated run that remains active", async () => {
     const retrieval = makeRetrieval();
     retrieval.describe.mockResolvedValue({
       type: "summary",
@@ -1176,9 +1176,8 @@ describe("createLcmExpandQueryTool", () => {
     const methods = callGatewayMock.mock.calls.map(
       ([opts]) => (opts as { method?: string }).method,
     );
-    expect(methods.indexOf("sessions.delete")).toBeGreaterThan(methods.indexOf("agent.wait"));
-    expect(methods).not.toContain("sessions.abort");
-    expect(methods).toContain("sessions.delete");
+    expect(methods.filter((method) => method === "agent.wait")).toHaveLength(2);
+    expect(methods).not.toContain("sessions.delete");
     expect(delegatedSessionKey).not.toBe("");
     expect(resolveDelegatedExpansionGrantId(delegatedSessionKey)).toBeNull();
     expect(getExpansionDelegationTelemetrySnapshotForTests()).toMatchObject({
@@ -1189,7 +1188,58 @@ describe("createLcmExpandQueryTool", () => {
     });
   });
 
-  it("holds the origin slot through timeout cancellation and releases it afterward", async () => {
+  it("deletes a timed-out delegated session only after the exact run settles", async () => {
+    const retrieval = makeRetrieval();
+    retrieval.describe.mockResolvedValue({
+      type: "summary",
+      summary: { conversationId: 42 },
+    });
+
+    let waitCalls = 0;
+    callGatewayMock.mockImplementation(async (opts: unknown) => {
+      const request = opts as { method?: string; params?: Record<string, unknown> };
+      if (request.method === "agent") {
+        return { runId: "run-timeout-then-settled" };
+      }
+      if (request.method === "agent.wait") {
+        waitCalls += 1;
+        return waitCalls === 1 ? { status: "timeout" } : { status: "ok" };
+      }
+      if (request.method === "sessions.delete") {
+        return { ok: true };
+      }
+      return {};
+    });
+
+    const tool = createLcmExpandQueryTool({
+      deps: makeDeps(),
+      lcm: makeEngine({ retrieval }),
+      sessionId: "agent:main:main",
+      requesterSessionKey: "agent:main:main",
+    });
+    const result = await tool.execute("call-timeout-then-settled", {
+      summaryIds: ["sum_a"],
+      prompt: "Summarize root cause",
+      conversationId: 42,
+    });
+
+    expect(result.details).toMatchObject({
+      errorCode: "DELEGATED_EXPANSION_TIMEOUT",
+    });
+    const calls = callGatewayMock.mock.calls.map(
+      ([opts]) => opts as { method?: string; params?: Record<string, unknown> },
+    );
+    expect(calls.map((call) => call.method)).toEqual([
+      "agent",
+      "agent.wait",
+      "agent.wait",
+      "sessions.delete",
+    ]);
+    expect(calls[1]?.params).toMatchObject({ runId: "run-timeout-then-settled" });
+    expect(calls[2]?.params).toMatchObject({ runId: "run-timeout-then-settled" });
+  });
+
+  it("holds the origin slot through timeout settlement and releases it afterward", async () => {
     const retrieval = makeRetrieval();
     retrieval.describe.mockResolvedValue({
       type: "summary",
@@ -1197,6 +1247,7 @@ describe("createLcmExpandQueryTool", () => {
     });
 
     let agentCalls = 0;
+    let firstRunWaitCalls = 0;
     let releaseCleanup!: () => void;
     const cleanupGate = new Promise<void>((resolve) => {
       releaseCleanup = resolve;
@@ -1212,12 +1263,16 @@ describe("createLcmExpandQueryTool", () => {
         return { runId: agentCalls === 1 ? "run-timeout" : "run-success" };
       }
       if (request.method === "agent.wait") {
-        return agentCalls === 1 ? { status: "timeout" } : { status: "ok" };
-      }
-      if (request.method === "sessions.delete") {
+        if (agentCalls !== 1) {
+          return { status: "ok" };
+        }
+        firstRunWaitCalls += 1;
+        if (firstRunWaitCalls === 1) {
+          return { status: "timeout" };
+        }
         signalCleanupStarted();
         await cleanupGate;
-        return { ok: true };
+        return { status: "timeout" };
       }
       if (request.method === "sessions.get") {
         return {
@@ -1326,7 +1381,7 @@ describe("createLcmExpandQueryTool", () => {
     expect(result.details).toMatchObject({
       error: "lcm_expand_query timed out waiting for delegated expansion (300s).",
     });
-    expect(waitCalls).toHaveLength(1);
+    expect(waitCalls).toHaveLength(2);
     expect(waitCalls[0]?.paramsTimeoutMs).toBe(waitCalls[0]?.timeoutMs);
     expect(Number(waitCalls[0]?.timeoutMs)).toBeGreaterThanOrEqual(299000);
     expect(Number(waitCalls[0]?.timeoutMs)).toBeLessThanOrEqual(300000);
@@ -1385,7 +1440,7 @@ describe("createLcmExpandQueryTool", () => {
     expect(result.details).toMatchObject({
       error: "lcm_expand_query timed out waiting for delegated expansion (30s).",
     });
-    expect(waitCalls).toHaveLength(1);
+    expect(waitCalls).toHaveLength(2);
     expect(waitCalls[0]?.paramsTimeoutMs).toBe(waitCalls[0]?.timeoutMs);
     expect(Number(waitCalls[0]?.timeoutMs)).toBeGreaterThanOrEqual(29000);
     expect(Number(waitCalls[0]?.timeoutMs)).toBeLessThanOrEqual(30000);
