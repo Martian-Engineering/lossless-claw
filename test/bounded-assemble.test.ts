@@ -318,6 +318,39 @@ describe("bounded assemble output", () => {
     expect(result.messages[result.messages.length - 1]?.role).not.toBe("assistant");
   });
 
+  it("uses the serialized safety target for a one-shot empty projection", async () => {
+    const engine = createEngine();
+    const sessionId = "session-empty-projection-fallback";
+    const sessionKey = "agent:main:internal-session-effects:one-shot-fork";
+    const conversation = await engine.getConversationStore().getOrCreateConversation(sessionId, {
+      sessionKey,
+    });
+    const tokenBudget = 8_000;
+    const liveMessages = makeHeavyLiveTranscript(40, 4_000);
+    const stableWindow = clampMessagesToSerializedBudget({
+      messages: liveMessages,
+      tokenBudget,
+      liveWindow: {},
+    });
+
+    const result = await engine.assemble({
+      sessionId,
+      sessionKey,
+      messages: liveMessages,
+      tokenBudget,
+    });
+    const serializedTokens = estimateSerializedMessagesTokens(result.messages);
+
+    expect(await engine.getSummaryStore().getContextItems(conversation.conversationId)).toEqual([]);
+    expect(stableWindow.serializedTokens).toBeLessThanOrEqual(
+      tokenBudget * LIVE_WINDOW_LOW_WATERMARK_RATIO,
+    );
+    expect(serializedTokens).toBeGreaterThan(stableWindow.serializedTokens);
+    expect(serializedTokens).toBeLessThanOrEqual(
+      tokenBudget * SERIALIZED_OUTPUT_CLAMP_SAFETY_RATIO,
+    );
+  });
+
   it("clamps assembled output whose serialized size exceeds the budget", async () => {
     const engine = createEngine();
     const sessionId = "session-clamped-assembled";

@@ -4743,7 +4743,15 @@ export class LcmContextEngine implements ContextEngine {
           messages: fallback.messages,
           tokenBudget,
           preserveSubstantiveAssistantTail: hostDeliversCurrentTurnSeparately,
-          liveWindow: this.getLiveWindowState(conversation.conversationId),
+          // An empty canonical projection commonly belongs to a one-shot
+          // fork whose inherited live transcript has not been published into
+          // LCM. There is no reusable assembled prefix to cache in that state,
+          // so trimming the first and often only request to the live-window
+          // low watermark discards substantially more context than the
+          // serialized safety target requires.
+          liveWindow: reason === "no-context-items"
+            ? undefined
+            : this.getLiveWindowState(conversation.conversationId),
         });
         if (clamp.clamped || clamp.overBudget) {
           this.deps.log.warn(
