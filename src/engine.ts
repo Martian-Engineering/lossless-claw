@@ -4704,6 +4704,29 @@ export class LcmContextEngine implements ContextEngine {
                 messagesHaveSameLiveCoverageSignature(message, liveMessages[index]!));
             unpersistedLiveSuffix = completeRawPrefix ? liveMessages.slice(projection.messages.length) : [];
             coverageTrailsLive = !completeRawPrefix && projection.stats.totalContextItems <= liveMessages.length;
+          } else if (coverageTrailsLive && projection.stats.summaryCount > 0) {
+            // Foreground publication can replace an initially ambiguous raw
+            // projection with a canonical summary prefix. Do not keep the
+            // pre-publication coverage decision latched when the retained raw
+            // tail still lines up with the live transcript. A divergent tail
+            // remains on the live path because its requested coverage is not
+            // proven by the newly published summaries.
+            const publishedContext = await this.summaryStore.getContextItems(
+              conversation.conversationId,
+            );
+            let trailingRawCount = 0;
+            for (let index = publishedContext.length - 1; index >= 0; index--) {
+              if (publishedContext[index]?.itemType !== "message") break;
+              trailingRawCount += 1;
+            }
+            const projectedRawTail = projection.messages.slice(-trailingRawCount);
+            const liveRawTail = liveMessages.slice(-trailingRawCount);
+            const completePublishedTail = trailingRawCount > 0 &&
+              projectedRawTail.length === trailingRawCount &&
+              liveRawTail.length === trailingRawCount &&
+              projectedRawTail.every((message, index) =>
+                messagesHaveSameLiveCoverageSignature(message, liveRawTail[index]!));
+            coverageTrailsLive = !completePublishedTail;
           }
           const withLiveInputs = appendUncoveredVolatileLiveInputsWithinBudget({
             assembledMessages: [...projection.messages, ...unpersistedLiveSuffix],
