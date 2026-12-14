@@ -4684,7 +4684,9 @@ export class LcmContextEngine implements ContextEngine {
       // Render without eviction so neither stored-count selection nor the
       // serialized clamp can hide pressure from foreground recovery. Include
       // live inputs and replay metadata, but not optional recall enrichment.
-      const foregroundRelief = await this.relieveAssemblyPressure({
+      // Live inputs alone cannot be compacted. Keep the bounded fallback below
+      // without creating or replacing debt for an empty persisted context.
+      const foregroundRelief = initialContextItems.length === 0 ? null : await this.relieveAssemblyPressure({
         ...params,
         conversationId: conversation.conversationId,
         tokenBudget,
