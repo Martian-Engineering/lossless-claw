@@ -626,12 +626,19 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
         sessionId, sessionFile,
         runtimeContext: { allowDeferredCompactionExecution: true, tokenBudget, llm: { complete } },
       });
+      const preempted = tokenBudget === 300 &&
+        (message === HOST_ABORT_MESSAGE || message === HOST_ABORTED_RESULT_MESSAGE);
       for (let attempt = 0; attempt <= MAX_PENDING_NODE_RETRIES; attempt++) {
         const debt = await maintenanceStore.getConversationCompactionMaintenance(conversationId);
-        if (debt?.nextAttemptAfter) vi.setSystemTime(debt.nextAttemptAfter.getTime() + 1);
+        if (!preempted && debt?.nextAttemptAfter) vi.setSystemTime(debt.nextAttemptAfter.getTime() + 1);
         const callsBefore = retired.mock.calls.length;
         const result = await maintain(retired);
         const publishesPrefix = partial && tokenBudget === 300 && attempt === 1;
+        if (preempted && !publishesPrefix) {
+          expect(await maintenanceStore.getConversationCompactionMaintenance(conversationId))
+            .toMatchObject({ pending: true, running: false, retryAttempts: 0,
+              lastFailureSummary: null, nextAttemptAfter: null });
+        }
         expect(result.reason).toContain(publishesPrefix ? "pending summaries published" : message);
         expect(retired.mock.calls.length - callsBefore).toBe(
           publishesPrefix ? 0 : partial && attempt === 0 ? 2 : 1,
@@ -659,7 +666,7 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
       expect(await engine.getConversationStore().getMessages(conversationId)).toEqual(sources);
       const debt = await maintenanceStore.getConversationCompactionMaintenance(conversationId);
       if (tokenBudget === 300) expect(debt?.pending).toBe(true);
-      if (debt?.nextAttemptAfter) vi.setSystemTime(debt.nextAttemptAfter.getTime() + 1);
+      if (!preempted && debt?.nextAttemptAfter) vi.setSystemTime(debt.nextAttemptAfter.getTime() + 1);
       const callsBeforeRecovery = retired.mock.calls.length;
       const fresh = vi.fn().mockResolvedValue({ text: "proper fresh summary" });
       await maintain(fresh);
@@ -679,6 +686,13 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
         if (partial) expect(nodes.map(node => node.content)).toContain("prepared before retirement");
       }
       expect(await engine.getConversationStore().getMessages(conversationId)).toEqual(sources);
+      if (preempted) {
+        expect(await maintenanceStore.getConversationCompactionMaintenance(conversationId))
+          .toMatchObject({ pending: false, retryAttempts: 0, nextAttemptAfter: null });
+        await maintain(fresh);
+        expect(await engine.getSummaryStore().getSummariesByConversation(conversationId)).toEqual(summaries);
+        expect(await engine.getConversationStore().getMessages(conversationId)).toEqual(sources);
+      }
       const logs = [api.logger.warn, api.logger.error].flatMap(log => vi.mocked(log).mock.calls).flat().join(" ");
       expect(logs).not.toContain("ALL PROVIDERS EXHAUSTED");
       expect(logs).not.toContain("Check provider keys and quotas");
