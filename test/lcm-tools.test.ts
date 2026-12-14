@@ -282,6 +282,7 @@ describe("LCM tools session scoping", () => {
         ],
         summaries: [],
         totalMatches: 1,
+        broadened: "any_term",
       })),
       expand: vi.fn(),
       describe: vi.fn(),
@@ -293,7 +294,7 @@ describe("LCM tools session scoping", () => {
       sessionId: "session-1",
     });
     const result = await tool.execute("call-details", {
-      pattern: "rally driver",
+      pattern: "rally racing",
       mode: "full_text",
     });
 
@@ -302,6 +303,9 @@ describe("LCM tools session scoping", () => {
       totalMatches?: number;
       messages?: Array<Record<string, unknown>>;
     };
+    expect(details).toMatchObject({ broadened: "any_term" });
+    expect(details.text).toContain("**Query broadened:**");
+    expect(details.text).toContain("**Sort:** relevance");
     expect(details.totalMatches).toBe(1);
     expect(details.text).toContain("**Total matches:** 1");
     expect(details.text).toContain("the rally driver story");
