@@ -166,6 +166,16 @@ describe("doctor cleaner apply", () => {
       },
     });
 
+    const integrity = await runDoctorCleanerTask(
+      untouchable,
+      { kind: "integrity", databasePath: dbPath },
+      { workerUrl: cleanerWorkerUrl },
+    );
+    expect(integrity).toMatchObject({
+      kind: "integrity",
+      checks: { messages_fts: "ok", summaries_fts: "ok", summaries_fts_cjk: "ok" },
+    });
+
     const scan = await runDoctorCleanerTask(
       untouchable,
       { kind: "scan", databasePath: dbPath, filterIds: ["cron_sessions"], agentIds: ["main"] },
