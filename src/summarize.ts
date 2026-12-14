@@ -11,7 +11,15 @@ import {
 } from "./summary-fallback.js";
 export { FALLBACK_SUMMARY_MARKER } from "./summary-fallback.js";
 
+export class LcmSummaryBudgetCutError extends Error {
+  constructor() {
+    super("Insufficient sweep time for another summary");
+    this.name = "LcmSummaryBudgetCutError";
+  }
+}
+
 export type LcmSummarizeOptions = {
+  deadlineAt?: number;
   previousSummary?: string;
   isCondensed?: boolean;
   depth?: number;
@@ -1613,6 +1621,16 @@ export async function createLcmSummarizeFromLegacyParams(params: {
 
     let lastAuthError: LcmProviderAuthError | undefined;
 
+    const remainingMs = () => (options?.deadlineAt ?? Infinity) - Date.now();
+    const retryFloorMs = Math.min(15_000, summarizerTimeoutMs);
+    const waitForFallback = async (index: number) => {
+      const delayMs = Math.min(500 * Math.pow(2, index), 8000);
+      if (remainingMs() < delayMs + retryFloorMs) {
+        throw new LcmSummaryBudgetCutError();
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    };
+    let startedCall = false;
     for (let index = 0; index < resolvedCandidates.length; index += 1) {
       const candidate = resolvedCandidates[index]!;
       const provider = candidate.provider;
@@ -1626,8 +1644,14 @@ export async function createLcmSummarizeFromLegacyParams(params: {
         label: string,
         reasoning?: string,
         maxTokensOverride?: number,
-      ) =>
-        withTimeout(params.deps.complete({
+      ) => {
+        const left = remainingMs();
+        if (left <= 0 || (startedCall && left < retryFloorMs)) {
+          throw new LcmSummaryBudgetCutError();
+        }
+        startedCall = true;
+        const timeoutMs = Math.min(summarizerTimeoutMs, left);
+        const completion = params.deps.complete({
           provider,
           model,
           ...(runtimeModelOverride ? { runtimeModelOverride } : {}),
@@ -1646,7 +1670,20 @@ export async function createLcmSummarizeFromLegacyParams(params: {
             ? ({ reasoningIfSupported: "low" } as const)
             : {}),
           ...(reasoning ? { reasoning } : {}),
-        }), summarizerTimeoutMs, label);
+        });
+        try {
+          const result = await withTimeout(completion, timeoutMs, label);
+          if (remainingMs() <= 0) {
+            throw new LcmSummaryBudgetCutError();
+          }
+          return result;
+        } catch (error) {
+          if (error instanceof SummarizerTimeoutError && left <= summarizerTimeoutMs) {
+            throw new LcmSummaryBudgetCutError();
+          }
+          throw error;
+        }
+      };
 
       const attemptSummarizerCall = async (
         label: string,
@@ -1693,6 +1730,7 @@ export async function createLcmSummarizeFromLegacyParams(params: {
           return result;
         } catch (err) {
           if (
+            err instanceof LcmSummaryBudgetCutError ||
             err instanceof LcmRuntimeLifecycleError ||
             err instanceof LcmRuntimeLlmPolicyError ||
             err instanceof LcmRuntimeLlmUnavailableError ||
@@ -1718,7 +1756,7 @@ export async function createLcmSummarizeFromLegacyParams(params: {
           params.deps.log.error(err.message);
           throw err;
         }
-        if (err instanceof LcmRuntimeLifecycleError) {
+        if (err instanceof LcmRuntimeLifecycleError || err instanceof LcmSummaryBudgetCutError) {
           // Host retirement is not a summarizer fault; the caller reports it once.
           throw err;
         }
@@ -1737,8 +1775,7 @@ export async function createLcmSummarizeFromLegacyParams(params: {
             params.deps.log.warn(
               `[lcm] PROVIDER FALLBACK: ${provider}/${model} auth failed → trying ${nextCandidate.provider}/${nextCandidate.model}`,
             );
-            const backoffMs = Math.min(500 * Math.pow(2, index), 8000);
-            await new Promise((r) => setTimeout(r, backoffMs));
+            await waitForFallback(index);
             continue;
           }
           throw lastAuthError;
@@ -1749,8 +1786,7 @@ export async function createLcmSummarizeFromLegacyParams(params: {
             params.deps.log.warn(
               `[lcm] PROVIDER FALLBACK: ${provider}/${model} provider error → trying ${nextCandidate.provider}/${nextCandidate.model}`,
             );
-            const backoffMs = Math.min(500 * Math.pow(2, index), 8000);
-            await new Promise((r) => setTimeout(r, backoffMs));
+            await waitForFallback(index);
             continue;
           }
           break;
@@ -1764,8 +1800,7 @@ export async function createLcmSummarizeFromLegacyParams(params: {
           params.deps.log.warn(
             `[lcm] PROVIDER FALLBACK: ${provider}/${model} ${isTimeout ? "timed out" : "failed"} → trying ${nextCandidate.provider}/${nextCandidate.model}`,
           );
-          const backoffMs = Math.min(500 * Math.pow(2, index), 8000);
-          await new Promise((r) => setTimeout(r, backoffMs));
+          await waitForFallback(index);
           continue;
         }
         if (err instanceof SummarizerTimeoutError) {
@@ -1956,7 +1991,7 @@ export async function createLcmSummarizeFromLegacyParams(params: {
             params.deps.log.error(retryErr.message);
             throw retryErr;
           }
-          if (retryErr instanceof LcmRuntimeLifecycleError) {
+          if (retryErr instanceof LcmRuntimeLifecycleError || retryErr instanceof LcmSummaryBudgetCutError) {
             throw retryErr;
           }
           if (retryErr instanceof LcmRuntimeLlmUnavailableError) {
@@ -1974,8 +2009,7 @@ export async function createLcmSummarizeFromLegacyParams(params: {
               params.deps.log.warn(
                 `[lcm] PROVIDER FALLBACK: ${provider}/${model} auth failed on retry → trying ${nextCandidate.provider}/${nextCandidate.model}`,
               );
-              const backoffMs = Math.min(500 * Math.pow(2, index), 8000);
-              await new Promise((r) => setTimeout(r, backoffMs));
+              await waitForFallback(index);
               continue;
             }
             throw lastAuthError;
@@ -1986,8 +2020,7 @@ export async function createLcmSummarizeFromLegacyParams(params: {
               params.deps.log.warn(
                 `[lcm] PROVIDER FALLBACK: ${provider}/${model} provider error on retry → trying ${nextCandidate.provider}/${nextCandidate.model}`,
               );
-              const backoffMs = Math.min(500 * Math.pow(2, index), 8000);
-              await new Promise((r) => setTimeout(r, backoffMs));
+              await waitForFallback(index);
               continue;
             }
             summary = initialSummary;
