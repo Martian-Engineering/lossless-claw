@@ -1672,11 +1672,9 @@ export async function createLcmSummarizeFromLegacyParams(params: {
           ...(reasoning ? { reasoning } : {}),
         });
         try {
-          const result = await withTimeout(completion, timeoutMs, label);
-          if (remainingMs() <= 0) {
-            throw new LcmSummaryBudgetCutError();
-          }
-          return result;
+          // A completion that wins the timer race can still be finalized.
+          // The sweep checks its deadline again before admitting further work.
+          return await withTimeout(completion, timeoutMs, label);
         } catch (error) {
           if (error instanceof SummarizerTimeoutError && left <= summarizerTimeoutMs) {
             throw new LcmSummaryBudgetCutError();

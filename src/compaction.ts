@@ -1192,7 +1192,10 @@ export class CompactionEngine {
         throw new LcmSummaryBudgetCutError();
       }
       const result = await input.summarize(text, aggressive, { ...options, deadlineAt: sweepDeadlineAt });
-      durations.push(Date.now() - started);
+      // Clock jumps and overruns must not block every subsequent full sweep.
+      const elapsed = Date.now() - started;
+      if (elapsed < 0 || elapsed >= sweepDeadlineMs) return result;
+      durations.push(elapsed);
       if (durations.length > 8) {
         durations.shift();
       }
