@@ -1,3 +1,4 @@
+import { compareStoredToTranscript } from "./lossless-oracle.js";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -128,6 +129,9 @@ describe("LcmContextEngine commitTurn", () => {
     const params = buildCommitTurnParams();
 
     await expect(engine.commitTurn(params)).resolves.toEqual({ status: "committed" });
+    expect(compareStoredToTranscript(params.messages, await readStoredMessages(engine))).toEqual({
+      missing: [], surplus: [], unexpected: [], firstOutOfOrder: null,
+    });
 
     expect((await readStoredMessages(engine)).map((message) => message.content)).toEqual([
       "current question",

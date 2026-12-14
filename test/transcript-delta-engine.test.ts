@@ -1,3 +1,4 @@
+import { compareStoredToTranscript } from "./lossless-oracle.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DatabaseSync } from "node:sqlite";
 import type { AgentMessage } from "../src/openclaw-bridge.js";
@@ -190,6 +191,9 @@ describe("transcript delta single writer through engine entry points", () => {
       "third",
     ]);
     expect(unstampedRowCount(db)).toBe(0);
+    expect(compareStoredToTranscript(host.visibleMessages().map((entry) => entry.message), rows(db))).toEqual({
+      missing: [], surplus: [], unexpected: [], firstOutOfOrder: null,
+    });
 
     // Steady state: one visible-delta read that returns nothing; the full read never runs.
     host.visibleReads = 0;

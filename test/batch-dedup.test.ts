@@ -1,3 +1,4 @@
+import { compareStoredToTranscript } from "./lossless-oracle.js";
 import { describe, expect, it, vi } from "vitest";
 import { BatchDeduplicator } from "../src/batch-dedup.js";
 import type { AgentMessage } from "../src/openclaw-bridge.js";
@@ -101,11 +102,16 @@ describe("BatchDeduplicator.matchHostDeliveredAssistantId", () => {
 
 describe("BatchDeduplicator.matchesPersistedAnchor", () => {
   it("matches an exact persisted replay", async () => {
-    const dedup = makeDedup({ messages: [storedMessage("assistant", "exact reply", 1)] });
+    const messages = [storedMessage("assistant", "exact reply", 1)];
+    const dedup = makeDedup({ messages });
+    const visible = [makeMessage({ role: "assistant", content: "exact reply" })];
+    const replay = await dedup.matchesPersistedAnchor(1, visible[0]);
+    const stored = replay ? messages : [...messages, storedMessage("assistant", "exact reply", 2)];
+    expect(compareStoredToTranscript(visible, stored)).toEqual({
+      missing: [], surplus: [], unexpected: [], firstOutOfOrder: null,
+    });
 
-    await expect(
-      dedup.matchesPersistedAnchor(1, makeMessage({ role: "assistant", content: "exact reply" })),
-    ).resolves.toBe(true);
+    expect(replay).toBe(true);
   });
 
   it("rejects a missing row and different content", async () => {
