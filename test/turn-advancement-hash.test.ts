@@ -102,12 +102,19 @@ function generate(random: () => number, depth: number): unknown {
 describe("serializeCanonicalTurnPayload", () => {
   const originalLocaleCompare = String.prototype.localeCompare;
   const originalArrayPrototypeParent = Object.getPrototypeOf(Array.prototype) as object;
+  const originalArrayIterator = Array.prototype[Symbol.iterator];
+  const arrayIteratorPrototype = Object.getPrototypeOf([][Symbol.iterator]()) as {
+    next: () => IteratorResult<unknown>;
+  };
+  const originalArrayIteratorNext = arrayIteratorPrototype.next;
 
   afterEach(() => {
     delete (Object.prototype as { toJSON?: unknown }).toJSON;
     delete (Array.prototype as unknown as Record<string, unknown>)["1"];
     String.prototype.localeCompare = originalLocaleCompare;
     Object.setPrototypeOf(Array.prototype, originalArrayPrototypeParent);
+    Array.prototype[Symbol.iterator] = originalArrayIterator;
+    arrayIteratorPrototype.next = originalArrayIteratorNext;
   });
 
   it("matches the recursive canonicalization on plain-data edge cases", () => {
@@ -306,6 +313,42 @@ describe("serializeCanonicalTurnPayload", () => {
       );
       expectSameObservableBehavior(() => ({ value: { items: [1, 2] }, effects: () => null }));
       Object.setPrototypeOf(Array.prototype, originalArrayPrototypeParent);
+    });
+
+    it("honors a replaced array iterator without calling it early", () => {
+      // Each run installs its counting replacement so both serializers see
+      // the same hook; restore before the comparison itself iterates.
+      const runWith = (install: (onCall: () => void) => void, serialize: (value: object) => string) => {
+        const value = { x: 0 };
+        let calls = 0;
+        install(() => {
+          calls += 1;
+          value.x += 1;
+        });
+        try {
+          return { output: serialize(value), calls };
+        } finally {
+          Array.prototype[Symbol.iterator] = originalArrayIterator;
+          arrayIteratorPrototype.next = originalArrayIteratorNext;
+        }
+      };
+      const replaceIterator = (onCall: () => void) => {
+        Array.prototype[Symbol.iterator] = function (this: unknown[]) {
+          onCall();
+          return originalArrayIterator.call(this);
+        };
+      };
+      const replaceNext = (onCall: () => void) => {
+        arrayIteratorPrototype.next = function (this: Iterator<unknown>) {
+          onCall();
+          return originalArrayIteratorNext.call(this);
+        };
+      };
+      for (const install of [replaceIterator, replaceNext]) {
+        const actual = runWith(install, serializeCanonicalTurnPayload);
+        const expected = runWith(install, legacySerialize);
+        expect(actual).toEqual(expected);
+      }
     });
 
     it("honors a replaced localeCompare, including its errors", () => {

@@ -99,8 +99,11 @@ function isArrayIndexKey(key: string): boolean {
  * array holes. Inspects descriptors only, so no accessor runs.
  */
 function hasStandardIntrinsics(): boolean {
-  for (const [holder, key, expected] of LEGACY_BUILTINS) {
-    if (Object.getOwnPropertyDescriptor(holder, key)?.value !== expected) {
+  // Indexed access only: iteration syntax would call a replaced array
+  // iterator before this check could detect it.
+  for (let index = 0; index < LEGACY_BUILTINS.length; index += 1) {
+    const builtin = LEGACY_BUILTINS[index]!;
+    if (Object.getOwnPropertyDescriptor(builtin[0], builtin[1])?.value !== builtin[2]) {
       return false;
     }
   }
@@ -124,10 +127,11 @@ function hasStandardIntrinsics(): boolean {
   if (!speciesDescriptor || speciesDescriptor.get !== INTRINSIC_ARRAY_SPECIES_GETTER) {
     return false;
   }
-  for (const prototype of [Array.prototype, Object.prototype]) {
-    if (Object.getOwnPropertyNames(prototype).some(isArrayIndexKey)) {
-      return false;
-    }
+  if (
+    Object.getOwnPropertyNames(Array.prototype).some(isArrayIndexKey) ||
+    Object.getOwnPropertyNames(Object.prototype).some(isArrayIndexKey)
+  ) {
+    return false;
   }
   return true;
 }
