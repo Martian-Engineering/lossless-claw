@@ -10,6 +10,8 @@
  * produces the same string without consuming call stack per level.
  */
 
+import { types as utilTypes } from "node:util";
+
 /** Thrown when a turn payload cannot be serialized for its receipt hash. */
 export class TurnAdvancementPayloadError extends Error {
   constructor(message: string) {
@@ -38,13 +40,17 @@ export function canonicalizeTurnPayloadRecursive(value: unknown): unknown {
   return value;
 }
 
-/** Signals an input whose legacy serialization the iterative path does not emulate. */
+/**
+ * Signals an input outside the plain-data subset the iterative serializer
+ * handles. The iterative walk runs no user code before raising it, so the
+ * legacy fallback observes the input exactly as if it ran alone.
+ */
 class UnsupportedCanonicalInput extends Error {}
 
 type ArrayFrame = {
   kind: "array";
-  source: object;
-  items: readonly unknown[];
+  source: readonly unknown[];
+  length: number;
   index: number;
 };
 
@@ -57,6 +63,7 @@ type ObjectFrame = {
 };
 
 const MAX_ARRAY_INDEX = 4_294_967_294;
+const INTRINSIC_ARRAY_SPECIES_GETTER = Object.getOwnPropertyDescriptor(Array, Symbol.species)?.get;
 
 /** True for keys that ordinary objects enumerate first, in ascending numeric order. */
 function isArrayIndexKey(key: string): boolean {
@@ -70,50 +77,87 @@ function isArrayIndexKey(key: string): boolean {
 }
 
 /**
+ * True when the intrinsics the legacy form depends on are unmodified: no
+ * inherited toJSON hook, default Array species, and no inherited index
+ * properties that would fill array holes. Inspects descriptors only, so no
+ * accessor runs.
+ */
+function hasStandardIntrinsics(): boolean {
+  if (
+    Object.getOwnPropertyDescriptor(Object.prototype, "toJSON") !== undefined ||
+    Object.getOwnPropertyDescriptor(Array.prototype, "toJSON") !== undefined
+  ) {
+    return false;
+  }
+  const constructorDescriptor = Object.getOwnPropertyDescriptor(Array.prototype, "constructor");
+  if (!constructorDescriptor || constructorDescriptor.value !== Array) {
+    return false;
+  }
+  const speciesDescriptor = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+  if (!speciesDescriptor || speciesDescriptor.get !== INTRINSIC_ARRAY_SPECIES_GETTER) {
+    return false;
+  }
+  for (const prototype of [Array.prototype, Object.prototype]) {
+    if (Object.getOwnPropertyNames(prototype).some(isArrayIndexKey)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Read one own data property without invoking accessors or proxy traps. */
+function readOwnDataProperty(source: object, key: string): { present: boolean; value: unknown } {
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  if (!descriptor) {
+    return { present: false, value: undefined };
+  }
+  if (!("value" in descriptor)) {
+    throw new UnsupportedCanonicalInput();
+  }
+  return { present: true, value: descriptor.value };
+}
+
+/**
  * Return the entries of one canonical object in the order JSON.stringify
  * emits them: Object.fromEntries keeps the localeCompare order for string
  * keys, but ordinary objects always enumerate array-index keys first.
  */
 function canonicalObjectEntries(value: object): Array<[string, unknown]> {
-  const sorted = Object.entries(value as Record<string, unknown>)
+  const sorted = Object.keys(value)
+    .map((key): [string, unknown] => [key, readOwnDataProperty(value, key).value])
     .filter(([, entry]) => entry !== undefined)
     .sort(([left], [right]) => left.localeCompare(right));
   const indexEntries: Array<[string, unknown]> = [];
   const namedEntries: Array<[string, unknown]> = [];
   for (const entry of sorted) {
-    if (entry[0] === "toJSON" && typeof entry[1] === "function") {
-      throw new UnsupportedCanonicalInput();
-    }
     (isArrayIndexKey(entry[0]) ? indexEntries : namedEntries).push(entry);
   }
   indexEntries.sort(([left], [right]) => Number(left) - Number(right));
   return indexEntries.length === 0 ? namedEntries : indexEntries.concat(namedEntries);
 }
 
-/** True when JSON.stringify omits this canonical value as an object property. */
-function isOmittedPropertyValue(value: unknown): boolean {
-  return value === undefined || typeof value === "function" || typeof value === "symbol";
-}
-
 /**
  * Serialize a turn payload exactly as
  * `JSON.stringify(canonicalizeTurnPayloadRecursive(value))` would, without
- * recursion. Cycles fail closed with {@link TurnAdvancementPayloadError}
- * instead of overflowing the stack; the error never includes payload content.
+ * recursion. Plain data (what a host replays from JSON) takes the iterative
+ * path; anything that could run user code during serialization (accessors,
+ * proxies, functions, BigInt, array subclasses, modified intrinsics) is
+ * handed untouched to the legacy form. Cycles in plain data fail closed with
+ * {@link TurnAdvancementPayloadError}; the error never includes payload content.
  */
 export function serializeCanonicalTurnPayload(value: object): string {
-  const objectPrototype = Object.prototype as { toJSON?: unknown };
-  const arrayPrototype = Array.prototype as unknown as { toJSON?: unknown };
-  if (typeof objectPrototype.toJSON === "function" || typeof arrayPrototype.toJSON === "function") {
+  if (!hasStandardIntrinsics()) {
     return serializeLegacy(value);
   }
   try {
-    return serializeIteratively(value);
+    return serializePlainDataIteratively(value);
   } catch (error) {
-    if (error instanceof UnsupportedCanonicalInput) {
-      return serializeLegacy(value);
+    if (error instanceof TurnAdvancementPayloadError) {
+      throw error;
     }
-    throw error;
+    // No user code has run yet, so the legacy form sees an untouched input
+    // and reproduces the original result or error.
+    return serializeLegacy(value);
   }
 }
 
@@ -121,41 +165,43 @@ function serializeLegacy(value: unknown): string {
   return JSON.stringify(canonicalizeTurnPayloadRecursive(value));
 }
 
-function serializeIteratively(root: unknown): string {
+function serializePlainDataIteratively(root: object): string {
   const parts: string[] = [];
   const stack: Array<ArrayFrame | ObjectFrame> = [];
   const ancestors = new Set<object>();
 
   /** Emit one canonical value, or open a container frame for it. */
-  const emitValue = (value: unknown, inArray: boolean): void => {
-    if (typeof value === "bigint") {
+  const emitValue = (value: unknown): void => {
+    if (typeof value === "bigint" || typeof value === "function") {
       throw new UnsupportedCanonicalInput();
     }
-    if (typeof value === "function") {
-      if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
-        throw new UnsupportedCanonicalInput();
-      }
-      if (inArray) {
-        parts.push("null");
-      }
+    if (value === null || typeof value !== "object") {
+      // Only array items reach here as undefined or symbols: object entries
+      // drop them first. JSON.stringify writes those array items as null.
+      parts.push(JSON.stringify(value) ?? "null");
       return;
     }
-    if (value === null || typeof value !== "object") {
-      const encoded = JSON.stringify(value);
-      parts.push(encoded === undefined ? "null" : encoded);
-      return;
+    if (utilTypes.isProxy(value)) {
+      throw new UnsupportedCanonicalInput();
     }
     if (ancestors.has(value)) {
       throw new TurnAdvancementPayloadError(
         "context-engine turn not committed: turn payload contains a circular reference",
       );
     }
-    ancestors.add(value);
     if (Array.isArray(value)) {
+      if (
+        Object.getPrototypeOf(value) !== Array.prototype ||
+        Object.getOwnPropertyDescriptor(value, "constructor") !== undefined
+      ) {
+        throw new UnsupportedCanonicalInput();
+      }
+      ancestors.add(value);
       parts.push("[");
-      stack.push({ kind: "array", source: value, items: value, index: 0 });
+      stack.push({ kind: "array", source: value, length: value.length, index: 0 });
       return;
     }
+    ancestors.add(value);
     parts.push("{");
     stack.push({
       kind: "object",
@@ -166,11 +212,11 @@ function serializeIteratively(root: unknown): string {
     });
   };
 
-  emitValue(root, true);
+  emitValue(root);
   while (stack.length > 0) {
     const frame = stack[stack.length - 1]!;
     if (frame.kind === "array") {
-      if (frame.index >= frame.items.length) {
+      if (frame.index >= frame.length) {
         parts.push("]");
         ancestors.delete(frame.source);
         stack.pop();
@@ -179,9 +225,10 @@ function serializeIteratively(root: unknown): string {
       if (frame.index > 0) {
         parts.push(",");
       }
-      const item = frame.items[frame.index];
+      // Holes stay holes in Array.prototype.map and serialize as null.
+      const item = readOwnDataProperty(frame.source, String(frame.index));
       frame.index += 1;
-      emitValue(item, true);
+      emitValue(item.value);
       continue;
     }
     if (frame.index >= frame.entries.length) {
@@ -192,10 +239,8 @@ function serializeIteratively(root: unknown): string {
     }
     const [key, entry] = frame.entries[frame.index]!;
     frame.index += 1;
-    if (isOmittedPropertyValue(entry)) {
-      if (typeof entry === "function" && typeof (entry as { toJSON?: unknown }).toJSON === "function") {
-        throw new UnsupportedCanonicalInput();
-      }
+    if (typeof entry === "symbol") {
+      // JSON.stringify omits symbol-valued properties.
       continue;
     }
     if (frame.wroteEntry) {
@@ -203,7 +248,7 @@ function serializeIteratively(root: unknown): string {
     }
     frame.wroteEntry = true;
     parts.push(JSON.stringify(key), ":");
-    emitValue(entry, false);
+    emitValue(entry);
   }
   return parts.join("");
 }
