@@ -957,7 +957,8 @@ export function isDeclinedByPayloadStoragePolicy(message: AgentMessage): boolean
       }
     }
   }
-  return isOpenClawRuntimeContextLeak(toStoredMessage(message));
+  // Same role/content toStoredMessage yields, without token accounting.
+  return isOpenClawRuntimeContextLeak(toStoredMessageIdentity(message));
 }
 
 export function isLikelyInjectedDeliveryOnlyTranscript(messages: AgentMessage[]): boolean {

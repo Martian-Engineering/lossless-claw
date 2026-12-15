@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DatabaseSync } from "node:sqlite";
 import type { AgentMessage } from "../src/openclaw-bridge.js";
 import type { LcmContextEngine } from "../src/engine.js";
-import { isDeclinedByPayloadStoragePolicy } from "../src/message-content.js";
+import { isDeclinedByPayloadStoragePolicy, OPENCLAW_RUNTIME_CONTEXT_SENTINEL } from "../src/message-content.js";
 import { attachTranscriptEntryMeta } from "../src/transcript.js";
 import {
   extractAssistantToolCallIdsForPairing,
@@ -235,11 +235,14 @@ describe("forced overflow recovery at the current-turn boundary (#1381)", () => 
   ])("refuses a newest %s the drain has not reached, then anchors it once", async (_label, message) => {
     const { host, engine, db, complete, warn } = setup();
     appendToolTurn(host, "Inspect the files and report their findings.", 12, "a");
+    // The turn so far is committed, so refusal must leave these rows intact.
+    await expect(engine.commitTurn(commitParams(host))).resolves.toEqual({ status: "committed" });
+    const before = storedRows(db);
+    expect(before.map((row) => row.entryId)).toEqual(host.visibleMessages().map((event) => event.id));
     const laggingId = host.append(message as unknown as AgentMessage);
     // Model drain-frontier lag: the delta stops before the newest entry, which
     // the full visible snapshot still shows.
     host.fencePosition = host.positionOf(laggingId);
-    const before = storedRows(db);
 
     const refused = await recover(engine);
 
@@ -247,9 +250,7 @@ describe("forced overflow recovery at the current-turn boundary (#1381)", () => 
     expect(refused.reason).toContain(REFUSED);
     expect(complete).not.toHaveBeenCalled();
     expect(refusals(warn)).toEqual([expect.stringContaining("declined=0 missing=1")]);
-    const afterRefusal = storedRows(db);
-    expect(afterRefusal.slice(0, before.length)).toEqual(before);
-    expect(afterRefusal.some((row) => row.entryId === laggingId)).toBe(false);
+    expect(storedRows(db)).toEqual(before);
 
     host.fencePosition = null;
     await expect(recover(engine)).resolves.toMatchObject({ ok: true, compacted: true });
@@ -319,6 +320,10 @@ describe("isDeclinedByPayloadStoragePolicy", () => {
     [{ role: "assistant", content: [], stopReason: "error" }, true],
     [{ role: "assistant", content: "", stop_reason: "aborted" }, true],
     [{ role: "assistant", stopReason: "error" }, true],
+    [{ role: "assistant", content: null, stopReason: "error" }, true],
+    [{ role: "assistant", content: [{ type: "text", text: `${OPENCLAW_RUNTIME_CONTEXT_SENTINEL}\nleak` }] }, true],
+    [{ role: "assistant", content: [{ type: "text", text: `Quoting ${OPENCLAW_RUNTIME_CONTEXT_SENTINEL}` }] }, false],
+    [{ role: "assistant", content: [{ type: "toolCall", id: "c", name: "read", arguments: {} }], stopReason: "error" }, false],
     [{ role: "assistant", content: [{ type: "text", text: "partial" }], stopReason: "error" }, false],
     [{ role: "assistant", content: [], stopReason: "stop" }, false],
     [{ role: "user", content: "", stopReason: "error" }, false],
