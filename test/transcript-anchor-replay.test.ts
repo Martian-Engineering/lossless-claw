@@ -14,7 +14,9 @@ const toolIdAliases = ["toolCallId", "tool_call_id", "toolUseId", "tool_use_id",
 const toolIdCases = [
   { label: "without an envelope id", envelopeId: undefined },
   { label: "overriding an envelope id", envelopeId: "envelope-call" },
-].flatMap((row) => toolIdAliases.map((alias) => ({ ...row, alias })));
+].flatMap((row) => toolIdAliases.map((alias) => ({ ...row, alias })))
+  // A text block's generic `id` never overrides the envelope call id.
+  .filter(({ envelopeId, alias }) => !(envelopeId && alias === "id"));
 
 /** Read one message's persisted anchor-trust state directly from SQLite. */
 function readTrustState(engine: ReturnType<typeof createEngine>, messageId: number) {

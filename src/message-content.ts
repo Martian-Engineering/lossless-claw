@@ -749,7 +749,8 @@ export function buildMessageParts(params: {
     const metadataRecord = block.metadata.raw as Record<string, unknown> | undefined;
     const rawBlockType = safeString(metadataRecord?.rawType) ?? block.type;
     const partType = toPartType(rawBlockType);
-    // Externalization preserves authored ids on these plain-text tool results.
+    // Externalization preserves authored ids on these plain-text tool results
+    // when the envelope carries none.
     const isTextToolResult =
       (role === "tool" || role === "toolResult") && isTextBlock(metadataRecord);
     const rawBlock =
@@ -759,14 +760,18 @@ export function buildMessageParts(params: {
             type: rawBlockType,
           }
         : (metadataRecord ?? message.content[ordinal]);
+    const blockId = safeString(metadataRecord?.id);
     const toolCallId =
       safeString(metadataRecord?.toolCallId) ??
       safeString(metadataRecord?.tool_call_id) ??
       safeString(metadataRecord?.toolUseId) ??
       safeString(metadataRecord?.tool_use_id) ??
       safeString(metadataRecord?.call_id) ??
-      (partType === "tool" || isTextToolResult ? safeString(metadataRecord?.id) : undefined) ??
-      topLevelToolCallId;
+      (partType === "tool" ? blockId : undefined) ??
+      topLevelToolCallId ??
+      // A text block's generic `id` is only a fallback: the envelope call id
+      // pairs the result with its call and matches rows stored before this.
+      (isTextToolResult ? blockId : undefined);
 
     parts.push({
       sessionId,

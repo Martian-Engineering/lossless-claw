@@ -6,7 +6,9 @@ const toolIdAliases = ["toolCallId", "tool_call_id", "toolUseId", "tool_use_id",
 const toolIdCases = [
   { label: "without an envelope id", envelopeId: undefined },
   { label: "overriding an envelope id", envelopeId: "envelope-call" },
-].flatMap((row) => toolIdAliases.map((alias) => ({ ...row, alias })));
+].flatMap((row) => toolIdAliases.map((alias) => ({ ...row, alias })))
+  // A text block's generic `id` never overrides the envelope call id.
+  .filter(({ envelopeId, alias }) => !(envelopeId && alias === "id"));
 const parts = (id: string, args: unknown) =>
   buildMessageParts({
     sessionId: "s",
@@ -121,6 +123,26 @@ describe("structured anchor identity", () => {
       );
       expect(toolProvenanceIdentity(build("exec:102", alias, role))).not.toBe(toolProvenanceIdentity(original));
     }
+  });
+
+  it.each(["tool", "toolResult"])("keeps the %s envelope call id over a text block's generic id", (role) => {
+    const build = (blockId: string, envelopeId = "call_real") =>
+      buildMessageParts({
+        sessionId: "s",
+        fallbackContent: "same output",
+        message: {
+          role,
+          toolCallId: envelopeId,
+          content: [{ type: "text", text: "same output", id: blockId }],
+        } as AgentMessage,
+      });
+    const original = build("block-1");
+    expect(original[0]!.toolCallId).toBe("call_real");
+    // Matches the same result stored before text-block ids were read.
+    expect(toolProvenanceIdentity(original)).toBe(toolProvenanceIdentity(build("block-2")));
+    expect(toolProvenanceIdentity(build("block-1", "call_other"))).not.toBe(
+      toolProvenanceIdentity(original),
+    );
   });
 
   it.each(["user", "assistant"])("does not promote ordinary %s text ids to tool provenance", (role) => {
