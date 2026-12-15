@@ -21,6 +21,7 @@ import {
   tempDirs,
 } from "./helpers.js";
 import { attachTranscriptEntryMeta } from "../src/transcript.js";
+import { canonicalizeTurnPayloadRecursive } from "../src/turn-advancement-hash.js";
 
 afterEach(cleanupEngineTestState);
 
@@ -412,7 +413,9 @@ describe("LcmContextEngine commitTurn", () => {
   });
 
   describe("deeply nested payloads", () => {
-    const DEPTH = 10_000;
+    // Deeper than the original recursive canonicalization can walk (~2k), yet
+    // within native JSON on every supported Node (~4.1k on Node 22).
+    const DEPTH = 3_000;
 
     /** One synthetic tool result whose JSON block nests `depth` objects deep. */
     function buildDeepToolTurn(leaf: string) {
@@ -443,6 +446,11 @@ describe("LcmContextEngine commitTurn", () => {
       // A durable host replays the turn after a JSON round trip.
       return { params: JSON.parse(JSON.stringify(params)) as typeof params, deepBlock };
     }
+
+    it("uses a fixture the original canonicalization could not hash", () => {
+      const { params } = buildDeepToolTurn("ok");
+      expect(() => canonicalizeTurnPayloadRecursive(params.messages)).toThrow(RangeError);
+    });
 
     beforeEach(() => {
       // The fake transcript host clones events with structuredClone, which

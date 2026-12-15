@@ -63,6 +63,22 @@ type ObjectFrame = {
 };
 
 const MAX_ARRAY_INDEX = 4_294_967_294;
+
+const ARRAY_ITERATOR_PROTOTYPE = Object.getPrototypeOf([][Symbol.iterator]()) as object;
+
+/** Builtins the legacy form calls, captured as loaded, keyed by holder. */
+const LEGACY_BUILTINS: ReadonlyArray<readonly [object, PropertyKey, unknown]> = [
+  [Array, "isArray", Array.isArray],
+  [Array.prototype, "map", Array.prototype.map],
+  [Array.prototype, "filter", Array.prototype.filter],
+  [Array.prototype, "sort", Array.prototype.sort],
+  [Array.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]],
+  [ARRAY_ITERATOR_PROTOTYPE, "next", (ARRAY_ITERATOR_PROTOTYPE as { next: unknown }).next],
+  [Object, "entries", Object.entries],
+  [Object, "fromEntries", Object.fromEntries],
+  [String.prototype, "localeCompare", String.prototype.localeCompare],
+  [JSON, "stringify", JSON.stringify],
+];
 const INTRINSIC_ARRAY_SPECIES_GETTER = Object.getOwnPropertyDescriptor(Array, Symbol.species)?.get;
 
 /** True for keys that ordinary objects enumerate first, in ascending numeric order. */
@@ -77,12 +93,23 @@ function isArrayIndexKey(key: string): boolean {
 }
 
 /**
- * True when the intrinsics the legacy form depends on are unmodified: no
- * inherited toJSON hook, default Array species, and no inherited index
- * properties that would fill array holes. Inspects descriptors only, so no
- * accessor runs.
+ * True when the intrinsics the legacy form depends on are unmodified since
+ * load: its builtins, the default prototype chains, no inherited toJSON hook,
+ * default Array species, and no inherited index properties that would fill
+ * array holes. Inspects descriptors only, so no accessor runs.
  */
 function hasStandardIntrinsics(): boolean {
+  for (const [holder, key, expected] of LEGACY_BUILTINS) {
+    if (Object.getOwnPropertyDescriptor(holder, key)?.value !== expected) {
+      return false;
+    }
+  }
+  if (
+    Object.getPrototypeOf(Object.prototype) !== null ||
+    Object.getPrototypeOf(Array.prototype) !== Object.prototype
+  ) {
+    return false;
+  }
   if (
     Object.getOwnPropertyDescriptor(Object.prototype, "toJSON") !== undefined ||
     Object.getOwnPropertyDescriptor(Array.prototype, "toJSON") !== undefined
@@ -152,7 +179,7 @@ export function serializeCanonicalTurnPayload(value: object): string {
   try {
     return serializePlainDataIteratively(value);
   } catch (error) {
-    if (error instanceof TurnAdvancementPayloadError) {
+    if (!(error instanceof UnsupportedCanonicalInput)) {
       throw error;
     }
     // No user code has run yet, so the legacy form sees an untouched input
@@ -169,6 +196,9 @@ function serializePlainDataIteratively(root: object): string {
   const parts: string[] = [];
   const stack: Array<ArrayFrame | ObjectFrame> = [];
   const ancestors = new Set<object>();
+  // Report a cycle only after the whole input is known to be plain data: an
+  // unsupported value elsewhere must still reach the legacy form first.
+  let cycleDetected = false;
 
   /** Emit one canonical value, or open a container frame for it. */
   const emitValue = (value: unknown): void => {
@@ -185,14 +215,15 @@ function serializePlainDataIteratively(root: object): string {
       throw new UnsupportedCanonicalInput();
     }
     if (ancestors.has(value)) {
-      throw new TurnAdvancementPayloadError(
-        "context-engine turn not committed: turn payload contains a circular reference",
-      );
+      cycleDetected = true;
+      parts.push("null");
+      return;
     }
     if (Array.isArray(value)) {
       if (
         Object.getPrototypeOf(value) !== Array.prototype ||
-        Object.getOwnPropertyDescriptor(value, "constructor") !== undefined
+        Object.getOwnPropertyDescriptor(value, "constructor") !== undefined ||
+        Object.getOwnPropertyDescriptor(value, "map") !== undefined
       ) {
         throw new UnsupportedCanonicalInput();
       }
@@ -249,6 +280,11 @@ function serializePlainDataIteratively(root: object): string {
     frame.wroteEntry = true;
     parts.push(JSON.stringify(key), ":");
     emitValue(entry);
+  }
+  if (cycleDetected) {
+    throw new TurnAdvancementPayloadError(
+      "context-engine turn not committed: turn payload contains a circular reference",
+    );
   }
   return parts.join("");
 }

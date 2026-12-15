@@ -100,9 +100,14 @@ function generate(random: () => number, depth: number): unknown {
 }
 
 describe("serializeCanonicalTurnPayload", () => {
+  const originalLocaleCompare = String.prototype.localeCompare;
+  const originalArrayPrototypeParent = Object.getPrototypeOf(Array.prototype) as object;
+
   afterEach(() => {
     delete (Object.prototype as { toJSON?: unknown }).toJSON;
     delete (Array.prototype as unknown as Record<string, unknown>)["1"];
+    String.prototype.localeCompare = originalLocaleCompare;
+    Object.setPrototypeOf(Array.prototype, originalArrayPrototypeParent);
   });
 
   it("matches the recursive canonicalization on plain-data edge cases", () => {
@@ -143,14 +148,20 @@ describe("serializeCanonicalTurnPayload", () => {
 
   it("serializes nesting far beyond the recursive limit", () => {
     let value: unknown = { leaf: "ok" };
+    const opens: string[] = [];
+    const closes: string[] = [];
     for (let level = 0; level < 100_000; level += 1) {
       value = level % 2 === 0 ? { child: value } : [value];
+      opens.push(level % 2 === 0 ? "{\"child\":" : "[");
+      closes.push(level % 2 === 0 ? "}" : "]");
     }
     const payload = { messages: [value] };
 
     expect(() => legacySerialize(payload)).toThrow(RangeError);
-    // Single-key objects are already canonical, so native JSON is the oracle.
-    expect(serializeCanonicalTurnPayload(payload)).toBe(JSON.stringify(payload));
+    // Built by hand: native JSON.stringify also overflows here on Node 22/24.
+    const expected =
+      "{\"messages\":[" + opens.reverse().join("") + "{\"leaf\":\"ok\"}" + closes.join("") + "]}";
+    expect(serializeCanonicalTurnPayload(payload)).toBe(expected);
   });
 
   it("fails closed on cycles without echoing payload content", () => {
@@ -168,6 +179,23 @@ describe("serializeCanonicalTurnPayload", () => {
       "context-engine turn not committed: turn payload contains a circular reference",
     );
     expect((caught as Error).message).not.toContain("secret");
+  });
+
+  it("defers the cycle error until the whole input is plain data", () => {
+    expectSameObservableBehavior(() => {
+      const cyclic: Record<string, unknown> = { leaf: "ok" };
+      cyclic.self = cyclic;
+      const value = {
+        "2": cyclic,
+        "10": {
+          get repair() {
+            delete cyclic.self;
+            return true;
+          },
+        },
+      };
+      return { value, effects: () => Object.keys(cyclic) };
+    });
   });
 
   describe("inputs that can run code during serialization", () => {
@@ -223,6 +251,10 @@ describe("serializeCanonicalTurnPayload", () => {
         value: { values: TaggedArray.from([1, 2]) },
         effects: () => null,
       }));
+      expectSameObservableBehavior(() => ({
+        value: { items: Object.assign([1, 2], { map: () => ["replacement"] }) },
+        effects: () => null,
+      }));
       expectSameObservableBehavior(() => {
         const items = [1, 2];
         Object.defineProperty(items, 0, {
@@ -264,6 +296,39 @@ describe("serializeCanonicalTurnPayload", () => {
 
       (Array.prototype as unknown as Record<string, unknown>)["1"] = "inherited";
       expectSameObservableBehavior(() => ({ value: { holes: [0, , 2] }, effects: () => null }));
+      delete (Array.prototype as unknown as Record<string, unknown>)["1"];
+
+      Object.setPrototypeOf(
+        Array.prototype,
+        Object.assign(Object.create(originalArrayPrototypeParent), {
+          toJSON: () => "hooked",
+        }),
+      );
+      expectSameObservableBehavior(() => ({ value: { items: [1, 2] }, effects: () => null }));
+      Object.setPrototypeOf(Array.prototype, originalArrayPrototypeParent);
+    });
+
+    it("honors a replaced localeCompare, including its errors", () => {
+      let calls = 0;
+      String.prototype.localeCompare = function (this: string, other: string) {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("first compare failed");
+        }
+        return originalLocaleCompare.call(this, other);
+      };
+      expectSameObservableBehavior(() => {
+        calls = 0;
+        return { value: { a: 1, b: 2 }, effects: () => calls };
+      });
+      expectSameObservableBehavior(() => {
+        calls = 1;
+        let reads = 0;
+        return {
+          value: { b: 1, a: { get nested() { reads += 1; return reads; } } },
+          effects: () => [calls, reads],
+        };
+      });
     });
   });
 });
