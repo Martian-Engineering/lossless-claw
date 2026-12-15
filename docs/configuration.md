@@ -557,12 +557,13 @@ openclaw backup create --verify
 ```
 
 The plugin manifest declares the default `lcm.db` and `lcm-files` as durable
-backup resources, so OpenClaw 2026.9.5 and later capture `lcm.db` with SQLite's
+backup resources, so OpenClaw 2026.10.10 and later capture `lcm.db` with SQLite's
 online backup API (a consistent snapshot, verified in the archive's SQLite
 inventory) instead of copying the live database and its `-wal`/`-shm` files.
-OpenClaw 2026.9.2 to 2026.9.4 accept the declaration but still copy the files
-as bytes. A custom `databasePath` outside the state directory is not covered by
-the declaration; snapshot it yourself.
+OpenClaw 2026.9.2 to 2026.10.9 accept the declaration but still copy the files
+as bytes. The declaration only covers the default paths under the state
+directory: a custom `databasePath` (`LCM_DATABASE_PATH`) or `largeFilesDir`
+(`LCM_LARGE_FILES_DIR`) outside it is not covered; back those up yourself.
 
 For a standalone copy, use SQLite's online backup rather than `cp` (copying a
 live WAL-mode database can capture a torn state):
