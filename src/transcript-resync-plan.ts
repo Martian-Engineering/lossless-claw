@@ -238,7 +238,7 @@ export class SuffixContentMatcher {
   private readonly byKey = new Map<string, ContentMatchCandidate[]>();
   private readonly pointers = new Map<string, number>();
   private lastClaimedSeq = Number.NEGATIVE_INFINITY;
-  /** Claims made while more than one in-order candidate shared the key. */
+  /** Claims made while more than one in-order candidate shared the entry's keys. */
   multiCandidateClaims = 0;
 
   constructor(rows: readonly ContentMatchCandidate[]) {
@@ -286,33 +286,43 @@ export class SuffixContentMatcher {
     keys: readonly string[],
     matches: (row: ContentMatchCandidate) => Promise<boolean>,
   ): Promise<ContentMatchCandidate | null> {
-    const candidates = new Map<number, ContentMatchCandidate>();
+    // Lazily merge the seq-ordered groups; each cursor only moves forward.
+    const cursors: { key: string; group: ContentMatchCandidate[]; index: number }[] = [];
+    let remaining = 0;
     for (const key of new Set(keys)) {
       const group = this.byKey.get(key);
       if (!group) continue;
-      let pointer = this.pointers.get(key) ?? 0;
-      while (pointer < group.length && group[pointer]!.seq <= this.lastClaimedSeq) {
-        pointer += 1;
+      let index = this.pointers.get(key) ?? 0;
+      while (index < group.length && group[index]!.seq <= this.lastClaimedSeq) {
+        index += 1;
       }
-      for (let index = pointer; index < group.length; index += 1) {
-        candidates.set(group[index]!.messageId, group[index]!);
-      }
+      remaining += group.length - index;
+      cursors.push({ key, group, index });
     }
-    const ordered = [...candidates.values()].sort((left, right) => left.seq - right.seq);
-    for (const row of ordered) {
-      if (!(await matches(row))) {
+    const tried = new Set<number>();
+    for (;;) {
+      let next: (typeof cursors)[number] | undefined;
+      for (const cursor of cursors) {
+        if (cursor.index >= cursor.group.length) continue;
+        if (!next || cursor.group[cursor.index]!.seq < next.group[next.index]!.seq) next = cursor;
+      }
+      if (!next) return null;
+      const row = next.group[next.index]!;
+      if (tried.has(row.messageId)) {
+        next.index += 1;
         continue;
       }
-      if (ordered.length > 1) {
+      tried.add(row.messageId);
+      if (!(await matches(row))) {
+        next.index += 1;
+        continue;
+      }
+      if (remaining > 1) {
         this.multiCandidateClaims += 1;
       }
-      for (const key of keys) {
-        const index = this.byKey.get(key)?.indexOf(row) ?? -1;
-        if (index >= 0) this.pointers.set(key, index + 1);
-      }
+      this.pointers.set(next.key, next.index + 1);
       this.lastClaimedSeq = row.seq;
       return row;
     }
-    return null;
   }
 }
