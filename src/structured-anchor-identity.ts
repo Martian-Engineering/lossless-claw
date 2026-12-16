@@ -1,4 +1,4 @@
-import { stripModelIdentityFromMetadataJson, TOOL_RAW_TYPES } from "./message-content.js";
+import { isTextBlock, stripModelIdentityFromMetadataJson, TOOL_RAW_TYPES } from "./message-content.js";
 import { canonicalizeReplayRawMetadata, pickTopLevelReplayMetadata } from "./replay-metadata.js";
 import type { CreateMessagePartInput } from "./store/conversation-store.js";
 import { asRecord, safeBoolean, safeString } from "./value-utils.js";
@@ -26,6 +26,29 @@ function json(value: string | null | undefined): unknown {
   }
 }
 
+const EXPLICIT_TOOL_ID_FIELDS = ["toolCallId", "tool_call_id", "toolUseId", "tool_use_id", "call_id"];
+
+/**
+ * The call id buildMessageParts takes only from a tool-result text block's
+ * generic `id`. Rows stored before that fallback leave the id column empty.
+ */
+export function textBlockFallbackToolCallId(part: Omit<CreateMessagePartInput, "sessionId">): string | null {
+  if (part.partType !== "text") return null;
+  const metadata = asRecord(json(part.metadata));
+  const role = metadata?.originalRole;
+  if ((role !== "tool" && role !== "toolResult") || safeString(metadata?.toolCallId)) return null;
+  const raw = metadata?.raw;
+  if (!isTextBlock(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (EXPLICIT_TOOL_ID_FIELDS.some((field) => safeString(record[field]))) return null;
+  return safeString(record.id) ?? null;
+}
+
+/** Read the call id of a row stored before the text-block fallback as current rows store it. */
+function partToolCallId(part: Omit<CreateMessagePartInput, "sessionId">): string | null {
+  return part.toolCallId || textBlockFallbackToolCallId(part);
+}
+
 function toolProvenance(part: Omit<CreateMessagePartInput, "sessionId">) {
   const metadata = asRecord(json(part.metadata));
   const envelope = pickTopLevelReplayMetadata(metadata ?? {});
@@ -38,7 +61,7 @@ function toolProvenance(part: Omit<CreateMessagePartInput, "sessionId">) {
   const block = raw && !externalizedText && TOOL_RAW_TYPES.has(safeString(raw.type) ?? "")
     ? canonicalizeReplayRawMetadata(raw)
     : undefined;
-  const id = part.toolCallId ?? safeString(block?.tool_use_id) ?? safeString(block?.call_id)
+  const id = partToolCallId(part) ?? safeString(block?.tool_use_id) ?? safeString(block?.call_id)
     ?? safeString(envelope.toolCallId);
   const name = block || (!raw && part.partType === "tool")
     ? part.toolName ?? safeString(block?.name) ?? safeString(envelope.toolName)
@@ -83,7 +106,7 @@ export function structuredPartsIdentity(
           type: part.partType,
           ordinal: part.ordinal,
           text: part.textContent ?? null,
-          id: part.toolCallId ?? null,
+          id: partToolCallId(part),
           name: part.toolName ?? null,
           input: json(part.toolInput),
           output: json(part.toolOutput),
