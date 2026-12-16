@@ -156,6 +156,54 @@ async function recover(
 }
 
 describe("authoritative forced overflow recovery", () => {
+  it("reaches a host-scaled target below the default protected tail without losing messages", async () => {
+    const entries = transcript(40);
+    const complete = vi.fn(async () => ({
+      content: [{ type: "text", text: "Completed file reads; original evidence remains linked." }],
+    }));
+    const engine = createEngineWithDeps({
+      ...config,
+      freshTailCount: 64,
+      freshTailMaxTokens: undefined,
+      maxAssemblyTokenBudget: 272_000,
+      contextThreshold: 0.75,
+      summaryMaxCallsPerWindow: 100,
+    }, {
+      complete,
+      readVisibleSessionTranscriptMessageEntries: async () => entries,
+    });
+
+    // A large host estimate scales the stored-context target below the normal
+    // recovery tail cap. Exercise public recovery, including real selection and storage.
+    const result = await engine.compact({
+      sessionId, sessionKey, sessionTarget, sessionFile: "",
+      tokenBudget: 272_000, currentTokenCount: 650_492,
+      compactionTarget: "budget", force: true, runtimeSettings,
+    });
+    expect(result).toMatchObject({ ok: true, compacted: true });
+    const target = result.result!.details!.targetTokens as number;
+    expect(target).toBeLessThan(51_000);
+    expect(result.result!.tokensAfter).toBeLessThanOrEqual(target);
+
+    const conversation = await engine.getConversationStore().getConversationForSession({ sessionId, sessionKey });
+    const store = engine.getConversationStore();
+    const rows = await store.getMessages(conversation!.conversationId);
+    expect(rows.map(row => row.transcriptEntryId)).toEqual(entries.map(entry => entry.entryId));
+    for (let index = 0; index < 40; index++) {
+      expect(rows.some(row => row.content.includes(`FILE_${index} `))).toBe(true);
+    }
+    const assembled = await engine.assemble({
+      sessionId, sessionKey, messages: entries.map(entry => entry.message),
+      tokenBudget: 272_000, runtimeSettings,
+    });
+    expect(assembled.messages.findLast(message => message.role === "user")?.content)
+      .toBe(entries[0]!.message.content);
+    const calls = assembled.messages.flatMap(extractAssistantToolCallIdsForPairing);
+    const results = assembled.messages.map(extractToolResultIdForPairing).filter(Boolean);
+    expect(results).toEqual(calls);
+    expect(results).toContain("call_39");
+  });
+
   it.each(["valid", "missing-facts", "different-urls", "reordered-urls", "different-text", "different-reasoning", "different-response", "no-host-entry"])(
     "requires complete host delivery and structured provenance: %s", async (variant) => {
       const engine = createEngineWithDeps(config);
