@@ -125,6 +125,7 @@ import { PROMPT_RECALL_MAX_MESSAGES, PROMPT_RECALL_SEARCH_CANDIDATE_LIMIT, build
 import { estimateAgentMessageTokens, extractRuntimePromptTokenCount } from "./token-accounting.js";
 import { asRecord, formatDurationMs, resolvePositiveInteger } from "./value-utils.js";
 import { extractOpenClawSenderMetadata } from "./openclaw-sender-metadata.js";
+import { serializeCanonicalTurnPayload } from "./turn-advancement-hash.js";
 
 type AgentMessage = Parameters<ContextEngine["ingest"]>[0]["message"];
 const LOSSLESS_AGENT_RUN_REQUIRED_HOST_CAPABILITIES: ContextEngineHostCapability[] = [
@@ -174,28 +175,14 @@ type PostTurnCompactionParams = {
   legacyCompactionParams?: Record<string, unknown>;
 };
 
-/** JSON.stringify semantics with stable object-key ordering for retry identity. */
-function canonicalizeTurnPayload(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((entry) => canonicalizeTurnPayload(entry));
-  }
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .filter(([, entry]) => entry !== undefined)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, entry]) => [key, canonicalizeTurnPayload(entry)]),
-    );
-  }
-  return value;
-}
-
 /** Build the current receipt hash or the beta.1 hash needed for upgrade retries. */
 function buildTurnAdvancementPayloadHash(
   params: CommitTurnParams,
   legacyPrePromptMessageCount?: number,
 ): string {
-  const canonicalPayload = canonicalizeTurnPayload({
+  // Iterative so deeply nested payloads hash instead of overflowing the stack;
+  // the serialized bytes match the original recursive canonicalization.
+  const serializedPayload = serializeCanonicalTurnPayload({
     admission: params.admission,
     isHeartbeat: params.isHeartbeat === true,
     messages: params.messages,
@@ -206,7 +193,7 @@ function buildTurnAdvancementPayloadHash(
     sessionKey: params.sessionKey,
     terminal: params.terminal,
   });
-  return createHash("sha256").update(JSON.stringify(canonicalPayload)).digest("hex");
+  return createHash("sha256").update(serializedPayload).digest("hex");
 }
 
 function assertValidTurnAdvancement(params: CommitTurnParams): void {
@@ -1589,7 +1576,7 @@ export class LcmContextEngine implements ContextEngine {
     conversationId: number;
     sessionId: string;
     sessionKey?: string;
-    result: CompactResult & { pending?: boolean; exhausted?: boolean };
+    result: CompactResult & { hostPreempted?: boolean; pending?: boolean; exhausted?: boolean };
     publicationPressureRemains?: boolean;
     publicationOnly?: boolean;
   }): Promise<void> {
@@ -1613,7 +1600,8 @@ export class LcmContextEngine implements ContextEngine {
       clearTokenObservations: result.compacted,
       // A publication check that cannot advance is not a successful retry of
       // the provider operation that established the failure and cooldown.
-      preserveRetryState: params.publicationOnly === true && result.ok && !result.compacted && keepPending,
+      preserveRetryState: result.hostPreempted === true ||
+        (params.publicationOnly === true && result.ok && !result.compacted && keepPending),
       ...(backoff ? { nextAttemptAfter: backoff } : {}),
     });
     // Queued requests carry the same pre-publication observation as the durable
@@ -1644,7 +1632,7 @@ export class LcmContextEngine implements ContextEngine {
     publishPolicy?: PendingCompactionPublishPolicy;
     abortSignal?: AbortSignal;
     onProgress?: () => void;
-  }): Promise<CompactResult & { pending?: boolean }> {
+  }): Promise<CompactResult & { hostPreempted?: boolean; pending?: boolean }> {
     const breakerScope = this.resolveSessionQueueKey(params.sessionId, params.sessionKey);
     const publicationOnly = params.publishPolicy === "publish-ready-only";
     // Publication consumes prepared work without resolving a model or spending
@@ -1814,9 +1802,16 @@ export class LcmContextEngine implements ContextEngine {
             ? "provider auth failure after partial compaction"
             : "provider auth failure"
           : lastResult.failureSummary;
+        // A foreground handoff can reach the completion bridge without an
+        // aborted maintenance signal. The worker has already released its claim.
+        // Keep shutdown, reload and ordinary provider failures on their own path.
+        const hostPreempted = lastResult.lifecycleInterrupted === true &&
+          (lastResult.failureSummary === "runtime.llm.complete was aborted by the host" ||
+           lastResult.failureSummary === "Session maintenance yielded to a foreground turn");
         return {
           ok: false,
           compacted: false,
+          ...(hostPreempted ? { hostPreempted: true } : {}),
           reason: failureReason,
           error: lastResult.failureSummary,
           result: lastResult,
