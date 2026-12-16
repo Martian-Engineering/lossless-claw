@@ -213,6 +213,27 @@ describe("SuffixContentMatcher", () => {
     expect(await matcher.claimAny(["legacy"], samePayload)).toBeNull();
   });
 
+  it("claims across keys in linear time, including past a rejected key's fenced rows", async () => {
+    const n = 2_000;
+    let reads = 0;
+    const counted = (candidate: ContentMatchCandidate) => {
+      const seq = candidate.seq;
+      return Object.defineProperty(candidate, "seq", { get: () => { reads += 1; return seq; } });
+    };
+    // n legacy rows that fail proof, then n modern rows that prove.
+    const rows = Array.from({ length: 2 * n }, (_, index) =>
+      counted(row(index + 1, index + 1, null, index < n ? "legacy" : "modern")),
+    );
+    const matcher = new SuffixContentMatcher(rows);
+    reads = 0;
+    const prove = async (candidate: ContentMatchCandidate) => candidate.messageId > n;
+    for (let claim = 1; claim <= n; claim += 1) {
+      expect((await matcher.claimAny(["modern", "legacy"], prove))?.messageId).toBe(n + claim);
+    }
+    // Quadratic rescans would read on the order of n * n sequences.
+    expect(reads).toBeLessThan(10 * n);
+  });
+
   it("never offers rows with neither text nor tool-call ids", () => {
     const matcher = new SuffixContentMatcher([row(1, 10, null, "empty", { hasContent: false })]);
     expect(matcher.isEmpty).toBe(true);

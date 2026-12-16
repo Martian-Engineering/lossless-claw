@@ -292,10 +292,7 @@ export class SuffixContentMatcher {
     for (const key of new Set(keys)) {
       const group = this.byKey.get(key);
       if (!group) continue;
-      let index = this.pointers.get(key) ?? 0;
-      while (index < group.length && group[index]!.seq <= this.lastClaimedSeq) {
-        index += 1;
-      }
+      const index = this.advancePastFence(key, group);
       remaining += group.length - index;
       cursors.push({ key, group, index });
     }
@@ -322,7 +319,23 @@ export class SuffixContentMatcher {
       }
       this.pointers.set(next.key, next.index + 1);
       this.lastClaimedSeq = row.seq;
+      // Persist every key's skip over rows now behind the order fence, so a
+      // losing key is not rescanned on later claims. Rejected rows after the
+      // fence stay eligible.
+      for (const cursor of cursors) {
+        if (cursor !== next) this.advancePastFence(cursor.key, cursor.group);
+      }
       return row;
     }
+  }
+
+  /** Move a key's pointer past rows at or behind the order fence; returns it. */
+  private advancePastFence(key: string, group: readonly ContentMatchCandidate[]): number {
+    let index = this.pointers.get(key) ?? 0;
+    while (index < group.length && group[index]!.seq <= this.lastClaimedSeq) {
+      index += 1;
+    }
+    this.pointers.set(key, index);
+    return index;
   }
 }
