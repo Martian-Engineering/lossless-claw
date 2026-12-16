@@ -119,7 +119,7 @@ import { buildDegradedLiveAssembleResult, clampMessagesToSerializedBudget, SERIA
 import { resolveBootstrapMaxTokens } from "./bootstrap-budget.js";
 import { batchLooksLikeHeartbeatAckTurn, pruneHeartbeatOkTurns } from "./heartbeat-filter.js";
 import { appendUncoveredVolatileLiveInputsWithinBudget, isVolatileLiveInputMessage, resolveProtectedFreshTailAssembledIndexes, stripTrailingAssistantPrefill } from "./live-coverage.js";
-import { buildMessageParts, extractMessageContent, filterPersistableMessages, hasPersistableMessageRole, isOpenClawRuntimeContextLeak, toStoredMessage } from "./message-content.js";
+import { buildMessageParts, extractMessageContent, filterPersistableMessages, hasPersistableMessageRole, isDeclinedByPayloadStoragePolicy, toStoredMessage } from "./message-content.js";
 import { batchHasRawReplayIds, filterPersistedRawIdReplayBatch } from "./raw-id-replay-filter.js";
 import { PROMPT_RECALL_MAX_MESSAGES, PROMPT_RECALL_SEARCH_CANDIDATE_LIMIT, buildPromptRecallProjectionFingerprint, extractPromptRecallIdentifiers, extractPromptRecallSnippet, findPromptRecallIdentifierIndex, isPromptRecallEligibleRole, normalizePromptRecallCoverageText, normalizePromptRecallText, renderPromptRecallMessage } from "./prompt-recall.js";
 import { estimateAgentMessageTokens, extractRuntimePromptTokenCount } from "./token-accounting.js";
@@ -3527,32 +3527,13 @@ export class LcmContextEngine implements ContextEngine {
     // Ingesting them pollutes the LCM database: on retry, the error messages
     // accumulate and get assembled into context, creating a positive feedback
     // loop where each retry sends an increasingly large (and malformed) payload
-    // that continues to fail.
-    if (message.role === "assistant") {
-      const topLevel = message as unknown as Record<string, unknown>;
-      const stopReason =
-        typeof topLevel.stopReason === "string"
-          ? topLevel.stopReason
-          : typeof topLevel.stop_reason === "string"
-            ? topLevel.stop_reason
-            : undefined;
-      if (stopReason === "error" || stopReason === "aborted") {
-        const content = topLevel.content;
-        const isEmpty =
-          content === undefined ||
-          content === null ||
-          content === "" ||
-          (Array.isArray(content) && content.length === 0);
-        if (isEmpty) {
-          return { ingested: false };
-        }
-      }
+    // that continues to fail. Leaked runtime-context blocks are skipped too.
+    // Overflow coverage applies this same predicate (verifyOverflowTurnCoverage).
+    if (isDeclinedByPayloadStoragePolicy(message)) {
+      return { ingested: false };
     }
 
     let stored = toStoredMessage(message);
-    if (isOpenClawRuntimeContextLeak(stored)) {
-      return { ingested: false };
-    }
 
     // Get or create conversation for this session
     const conversationId =
@@ -5100,7 +5081,10 @@ export class LcmContextEngine implements ContextEngine {
   /**
    * Overflow recovery may compact only a fully represented current turn:
    * every visible entry from the latest user message on must be stored, in
-   * order, as the raw tail of the context projection.
+   * order, as the raw tail of the context projection. The only entries exempt
+   * from storage are those ingestion declines by payload alone (for example
+   * the empty provider error a failed overflow request appends); they never
+   * receive a row, so the next user turn is not required to excuse them.
    */
   private async verifyOverflowTurnCoverage(
     conversationId: number,
@@ -5110,23 +5094,40 @@ export class LcmContextEngine implements ContextEngine {
     // Reconciliation may deliberately skip uncertain history. Only a fully
     // represented current turn may authorize the recovery-only tail exception.
     const ids = entries.map((entry) => entry.entryId);
-    const turnIds = new Set(entries.slice(latestUserIndex)
-      .filter((entry) => hasPersistableMessageRole(entry.message))
-      .map((entry) => entry.entryId));
+    const turn = entries.slice(latestUserIndex)
+      .filter((entry) => hasPersistableMessageRole(entry.message));
+    const turnIds = new Set(turn.map((entry) => entry.entryId));
+    const turnOrder = new Map(turn.map((entry, index) => [entry.entryId, index]));
     const storedIds = await this.conversationStore.filterExistingTranscriptEntryIds(conversationId, [...turnIds]);
+    // Each entry is judged by its own id and payload, never by counts: an
+    // unstored entry is acceptable only when ingestion declines its payload.
+    const unstored = turn.filter((entry) => !storedIds.has(entry.entryId));
+    const declined = unstored.filter((entry) => isDeclinedByPayloadStoragePolicy(entry.message));
+    const missing = unstored.length - declined.length;
     const context = await this.summaryStore.getContextItems(conversationId);
     const raw = await Promise.all(context.filter((item) => item.messageId != null)
       .map((item) => this.conversationStore.getMessageById(item.messageId!)));
     const userIndex = raw.findLastIndex((message) => message?.role === "user");
-    if (storedIds.size !== turnIds.size || userIndex < 0 ||
-        raw[userIndex]?.transcriptEntryId !== ids[latestUserIndex] ||
-        raw.slice(userIndex).some((message) => !message?.transcriptEntryId || !turnIds.has(message.transcriptEntryId))) {
-      const currentRaw = userIndex < 0 ? [] : raw.slice(userIndex);
+    const currentRaw = userIndex < 0 ? [] : raw.slice(userIndex);
+    // Raw rows must follow visible order; earlier recoveries may have
+    // summarized some of them, so the tail is an ordered subsequence.
+    const rawPositions = currentRaw.map((message) =>
+      message?.transcriptEntryId ? turnOrder.get(message.transcriptEntryId) : undefined);
+    const rawInOrder = rawPositions.every((position, index) =>
+      position !== undefined && (index === 0 || position > rawPositions[index - 1]!));
+    if (missing > 0 || userIndex < 0 ||
+        raw[userIndex]?.transcriptEntryId !== ids[latestUserIndex] || !rawInOrder) {
       this.deps.log.warn(`[lcm] overflow coverage refused: visible=${turnIds.size} anchored=${storedIds.size}` +
+        ` declined=${declined.length} missing=${missing}` +
         ` raw=${currentRaw.length} unanchored=${currentRaw.filter((message) => !message?.transcriptEntryId).length}` +
         ` outsideTurn=${currentRaw.filter((message) => message?.transcriptEntryId && !turnIds.has(message.transcriptEntryId)).length}` +
+        ` rawInOrder=${rawInOrder}` +
         ` initiatingUserMatches=${userIndex >= 0 && raw[userIndex]?.transcriptEntryId === ids[latestUserIndex]}`);
       throw new Error("overflow transcript has incomplete current-turn coverage");
+    }
+    if (declined.length > 0) {
+      this.deps.log.debug(`[lcm] overflow coverage: ${declined.length} current-turn entr${declined.length === 1 ? "y" : "ies"}` +
+        ` declined by storage policy (${declined.map((entry) => entry.entryId).join(",")}); anchored=${storedIds.size}`);
     }
     await this.conversationStore.markConversationBootstrapped(conversationId);
     return undefined;

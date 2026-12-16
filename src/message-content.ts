@@ -928,6 +928,39 @@ export function isOpenClawRuntimeContextLeak(stored: Pick<StoredMessage, "role" 
   );
 }
 
+/**
+ * Storage policy decided by the payload alone, independent of stored rows:
+ * true for an assistant message that failed or was aborted without content
+ * (the provider error a host appends when a request fails, for example on
+ * context overflow) and for a leaked OpenClaw runtime-context block.
+ * Ingestion never creates a row for such a message, so its transcript entry
+ * can never be anchored.
+ */
+export function isDeclinedByPayloadStoragePolicy(message: AgentMessage): boolean {
+  if (message.role === "assistant") {
+    const topLevel = message as unknown as Record<string, unknown>;
+    const stopReason =
+      typeof topLevel.stopReason === "string"
+        ? topLevel.stopReason
+        : typeof topLevel.stop_reason === "string"
+          ? topLevel.stop_reason
+          : undefined;
+    if (stopReason === "error" || stopReason === "aborted") {
+      const content = topLevel.content;
+      if (
+        content === undefined ||
+        content === null ||
+        content === "" ||
+        (Array.isArray(content) && content.length === 0)
+      ) {
+        return true;
+      }
+    }
+  }
+  // Same role/content toStoredMessage yields, without token accounting.
+  return isOpenClawRuntimeContextLeak(toStoredMessageIdentity(message));
+}
+
 export function isLikelyInjectedDeliveryOnlyTranscript(messages: AgentMessage[]): boolean {
   return (
     messages.length > 0 &&
