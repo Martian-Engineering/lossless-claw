@@ -1589,7 +1589,7 @@ export class LcmContextEngine implements ContextEngine {
     conversationId: number;
     sessionId: string;
     sessionKey?: string;
-    result: CompactResult & { pending?: boolean; exhausted?: boolean };
+    result: CompactResult & { hostPreempted?: boolean; pending?: boolean; exhausted?: boolean };
     publicationPressureRemains?: boolean;
     publicationOnly?: boolean;
   }): Promise<void> {
@@ -1613,7 +1613,8 @@ export class LcmContextEngine implements ContextEngine {
       clearTokenObservations: result.compacted,
       // A publication check that cannot advance is not a successful retry of
       // the provider operation that established the failure and cooldown.
-      preserveRetryState: params.publicationOnly === true && result.ok && !result.compacted && keepPending,
+      preserveRetryState: result.hostPreempted === true ||
+        (params.publicationOnly === true && result.ok && !result.compacted && keepPending),
       ...(backoff ? { nextAttemptAfter: backoff } : {}),
     });
     // Queued requests carry the same pre-publication observation as the durable
@@ -1644,7 +1645,7 @@ export class LcmContextEngine implements ContextEngine {
     publishPolicy?: PendingCompactionPublishPolicy;
     abortSignal?: AbortSignal;
     onProgress?: () => void;
-  }): Promise<CompactResult & { pending?: boolean }> {
+  }): Promise<CompactResult & { hostPreempted?: boolean; pending?: boolean }> {
     const breakerScope = this.resolveSessionQueueKey(params.sessionId, params.sessionKey);
     const publicationOnly = params.publishPolicy === "publish-ready-only";
     // Publication consumes prepared work without resolving a model or spending
@@ -1814,9 +1815,16 @@ export class LcmContextEngine implements ContextEngine {
             ? "provider auth failure after partial compaction"
             : "provider auth failure"
           : lastResult.failureSummary;
+        // A foreground handoff can reach the completion bridge without an
+        // aborted maintenance signal. The worker has already released its claim.
+        // Keep shutdown, reload and ordinary provider failures on their own path.
+        const hostPreempted = lastResult.lifecycleInterrupted === true &&
+          (lastResult.failureSummary === "runtime.llm.complete was aborted by the host" ||
+           lastResult.failureSummary === "Session maintenance yielded to a foreground turn");
         return {
           ok: false,
           compacted: false,
+          ...(hostPreempted ? { hostPreempted: true } : {}),
           reason: failureReason,
           error: lastResult.failureSummary,
           result: lastResult,
