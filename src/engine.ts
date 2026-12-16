@@ -125,6 +125,7 @@ import { PROMPT_RECALL_MAX_MESSAGES, PROMPT_RECALL_SEARCH_CANDIDATE_LIMIT, build
 import { estimateAgentMessageTokens, extractRuntimePromptTokenCount } from "./token-accounting.js";
 import { asRecord, formatDurationMs, resolvePositiveInteger } from "./value-utils.js";
 import { extractOpenClawSenderMetadata } from "./openclaw-sender-metadata.js";
+import { serializeCanonicalTurnPayload } from "./turn-advancement-hash.js";
 
 type AgentMessage = Parameters<ContextEngine["ingest"]>[0]["message"];
 const LOSSLESS_AGENT_RUN_REQUIRED_HOST_CAPABILITIES: ContextEngineHostCapability[] = [
@@ -174,28 +175,14 @@ type PostTurnCompactionParams = {
   legacyCompactionParams?: Record<string, unknown>;
 };
 
-/** JSON.stringify semantics with stable object-key ordering for retry identity. */
-function canonicalizeTurnPayload(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((entry) => canonicalizeTurnPayload(entry));
-  }
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .filter(([, entry]) => entry !== undefined)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, entry]) => [key, canonicalizeTurnPayload(entry)]),
-    );
-  }
-  return value;
-}
-
 /** Build the current receipt hash or the beta.1 hash needed for upgrade retries. */
 function buildTurnAdvancementPayloadHash(
   params: CommitTurnParams,
   legacyPrePromptMessageCount?: number,
 ): string {
-  const canonicalPayload = canonicalizeTurnPayload({
+  // Iterative so deeply nested payloads hash instead of overflowing the stack;
+  // the serialized bytes match the original recursive canonicalization.
+  const serializedPayload = serializeCanonicalTurnPayload({
     admission: params.admission,
     isHeartbeat: params.isHeartbeat === true,
     messages: params.messages,
@@ -206,7 +193,7 @@ function buildTurnAdvancementPayloadHash(
     sessionKey: params.sessionKey,
     terminal: params.terminal,
   });
-  return createHash("sha256").update(JSON.stringify(canonicalPayload)).digest("hex");
+  return createHash("sha256").update(serializedPayload).digest("hex");
 }
 
 function assertValidTurnAdvancement(params: CommitTurnParams): void {
