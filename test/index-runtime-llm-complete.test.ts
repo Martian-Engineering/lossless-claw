@@ -14,6 +14,10 @@ type RegisteredEngineFactory = (() => unknown) | undefined;
 const RELOAD_ADMISSION_MESSAGE =
   "Model runtime replacement is in progress; admitted plugin work cannot wait for the reload. Retry after the plugin reload completes.";
 const RETIRED_INVENTORY_MESSAGE = "Plugin inventory has retired; begin a new plugin operation.";
+/** OpenClaw aborts deferred maintenance (and its model calls) when a foreground turn needs the session. */
+const HOST_ABORT_MESSAGE = "Session maintenance yielded to a foreground turn";
+/** Bridge message for a host that resolves a canceled request with stopReason "aborted". */
+const HOST_ABORTED_RESULT_MESSAGE = "runtime.llm.complete was aborted by the host";
 /** A lifecycle refusal only recognizable by OpenClaw's stable error code. */
 const CODED_LIFECYCLE_MESSAGE = "Plugin runtime is restarting.";
 
@@ -34,11 +38,22 @@ function codedHostError(code: string, message: string, cause?: unknown): Error {
   });
 }
 
+/** Mirrors OpenClaw's createAbortError: a plain Error renamed to AbortError. */
+function hostAbortError(message = HOST_ABORT_MESSAGE, options?: ErrorOptions): Error {
+  return Object.assign(new Error(message, options), { name: "AbortError" });
+}
+
 function hostRejection(message: string): Error {
+  if (message === HOST_ABORT_MESSAGE) return hostAbortError();
   if (message === CODED_LIFECYCLE_MESSAGE) return codedHostError("LLM_RUNTIME_LIFECYCLE", message);
   return message === RELOAD_ADMISSION_MESSAGE
     ? new HostAdmissionBlockedError(message, { admissionBlocked: true })
     : new Error(message);
+}
+/** Host outcome for a lifecycle case: a canceled in-flight request resolves empty with stopReason "aborted". */
+async function hostLifecycleOutcome(message: string): Promise<{ text: string; stopReason: string }> {
+  if (message === HOST_ABORTED_RESULT_MESSAGE) return { text: "", stopReason: "aborted" };
+  throw hostRejection(message);
 }
 type RuntimeLlmComplete = ReturnType<typeof vi.fn>;
 
@@ -139,6 +154,7 @@ function getRegisteredEngine(api: OpenClawPluginApi, getFactory: () => Registere
         messages: Array<{ role: string; content: unknown }>;
         maxTokens: number;
         temperature?: number;
+        reasoning?: string;
         reasoningIfSupported?: string;
       }) => Promise<CompletionResult>;
       resolveModel: (modelRef?: string, providerHint?: string) => {
@@ -198,6 +214,7 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
         systemPrompt: "System summary policy.",
         purpose: "lossless-claw compaction summarization",
         authProfileId: "openai-codex:work",
+        reasoning: "low",
       });
       expect(result).toMatchObject({
         content: [{ type: "text", text: "summary output" }],
@@ -206,6 +223,38 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
         agentId: "research-agent",
         request_api: "runtime.llm",
       });
+    } finally {
+      closeLcmConnection(dbPath);
+    }
+  });
+
+  it.each([
+    { reasoning: "high", reasoningIfSupported: "low", expected: "high" },
+    { reasoning: " high ", reasoningIfSupported: " low ", expected: "high" },
+    { reasoning: " ", reasoningIfSupported: " low ", expected: "low" },
+    { reasoning: undefined, reasoningIfSupported: undefined, expected: undefined },
+    { reasoning: " ", reasoningIfSupported: " ", expected: undefined },
+  ])("forwards effective reasoning to the host: %j", async ({ reasoning, reasoningIfSupported, expected }) => {
+    const runtimeLlmComplete = vi.fn(async (_request: unknown) => ({ text: "summary output" }));
+    const { api, getFactory, dbPath } = buildApi({ runtimeLlmComplete });
+    const engine = getRegisteredEngine(api, getFactory);
+
+    try {
+      await engine.deps.complete({
+        model: "gpt-5.4",
+        messages: [{ role: "user", content: "Summarize this." }],
+        maxTokens: 256,
+        reasoning,
+        reasoningIfSupported,
+      });
+
+      expect(runtimeLlmComplete).toHaveBeenCalledTimes(1);
+      const request = runtimeLlmComplete.mock.calls[0]?.[0];
+      if (expected === undefined) {
+        expect(request).not.toHaveProperty("reasoning");
+      } else {
+        expect(request).toHaveProperty("reasoning", expected);
+      }
     } finally {
       closeLcmConnection(dbPath);
     }
@@ -417,6 +466,11 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
       name: "host lifecycle code with an unlisted message",
       error: () => codedHostError("LLM_RUNTIME_LIFECYCLE", CODED_LIFECYCLE_MESSAGE, new Error("retired")),
     },
+    { name: "host maintenance abort", error: () => hostAbortError() },
+    {
+      name: "DOMException abort",
+      error: () => new DOMException("This operation was aborted", "AbortError"),
+    },
     {
       name: "wrapped admissionBlocked cause",
       error: () => new Error("Plugin LLM completion failed", {
@@ -432,6 +486,62 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
       const result = await engine.deps.complete({ model: "test", messages: [], maxTokens: 100 });
       expect(result.error).toEqual({ kind: "runtime_lifecycle", message: rejection.message });
       expect(api.logger.error).not.toHaveBeenCalled();
+    } finally {
+      closeLcmConnection(dbPath);
+    }
+  });
+
+  it("classifies a resolved stopReason \"aborted\" completion as lifecycle", async () => {
+    const usage = { input: 120, output: 7 };
+    const runtimeLlmComplete = vi.fn().mockResolvedValue({
+      text: "partial", stopReason: "aborted", provider: "anthropic", model: "m", agentId: "main", usage,
+    });
+    const { api, getFactory, dbPath } = buildApi({ runtimeLlmComplete });
+    try {
+      const engine = getRegisteredEngine(api, getFactory);
+      const result = await engine.deps.complete({ model: "test", messages: [], maxTokens: 100 });
+      expect(result.error).toEqual({ kind: "runtime_lifecycle", message: HOST_ABORTED_RESULT_MESSAGE });
+      // Partial text from a canceled request is never treated as a summary.
+      expect(result.content).toEqual([]);
+      expect(result).toMatchObject({ provider: "anthropic", model: "m", usage });
+    } finally {
+      closeLcmConnection(dbPath);
+    }
+  });
+
+  it.each(["stop", "error", undefined])("leaves stopReason %s results on the normal path", async (stopReason) => {
+    const runtimeLlmComplete = vi.fn().mockResolvedValue({ text: "summary text", stopReason });
+    const { api, getFactory, dbPath } = buildApi({ runtimeLlmComplete });
+    try {
+      const engine = getRegisteredEngine(api, getFactory);
+      const result = await engine.deps.complete({ model: "test", messages: [], maxTokens: 100 });
+      expect(result.error).toBeUndefined();
+      expect(result.content).toEqual([{ type: "text", text: "summary text" }]);
+    } finally {
+      closeLcmConnection(dbPath);
+    }
+  });
+
+  it.each(["length", "stop", "error"])("forwards the host stopReason %s on success", async (stopReason) => {
+    const runtimeLlmComplete = vi.fn().mockResolvedValue({ text: "summary text", stopReason });
+    const { api, getFactory, dbPath } = buildApi({ runtimeLlmComplete });
+    try {
+      const engine = getRegisteredEngine(api, getFactory);
+      const result = await engine.deps.complete({ model: "test", messages: [], maxTokens: 100 });
+      // summarize.ts reads stopReason to detect truncated output and provider failures.
+      expect(result.stopReason).toBe(stopReason);
+    } finally {
+      closeLcmConnection(dbPath);
+    }
+  });
+
+  it("omits stopReason when the host does not report one", async () => {
+    const runtimeLlmComplete = vi.fn().mockResolvedValue({ text: "summary text" });
+    const { api, getFactory, dbPath } = buildApi({ runtimeLlmComplete });
+    try {
+      const engine = getRegisteredEngine(api, getFactory);
+      const result = await engine.deps.complete({ model: "test", messages: [], maxTokens: 100 });
+      expect(result).not.toHaveProperty("stopReason");
     } finally {
       closeLcmConnection(dbPath);
     }
@@ -459,6 +569,25 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
       kind: "provider_error",
     },
     {
+      name: "timeout that is not an abort",
+      error: () => new DOMException("The operation timed out", "TimeoutError"),
+      kind: "provider_error",
+    },
+    {
+      name: "provider failure caused by the client's own abort",
+      error: () =>
+        Object.assign(new Error("Plugin LLM completion failed"), {
+          code: "LLM_COMPLETION_FAILED",
+          cause: hostAbortError(),
+        }),
+      kind: "provider_error",
+    },
+    {
+      name: "provider message that only mentions an abort",
+      error: () => Object.assign(new Error("AbortError: upstream aborted the stream"), { status: 502 }),
+      kind: "provider_error",
+    },
+    {
       name: "missing runtime owner without admission block",
       error: () => new HostAdmissionBlockedError("prepared model runtime owner is not published"),
       kind: "provider_error",
@@ -477,14 +606,20 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
   });
 
   it.each(
-    [RETIRED_INVENTORY_MESSAGE, RELOAD_ADMISSION_MESSAGE, CODED_LIFECYCLE_MESSAGE].flatMap((message) => [
+    [
+      RETIRED_INVENTORY_MESSAGE,
+      RELOAD_ADMISSION_MESSAGE,
+      CODED_LIFECYCLE_MESSAGE,
+      HOST_ABORT_MESSAGE,
+      HOST_ABORTED_RESULT_MESSAGE,
+    ].flatMap((message) => [
       { message, partial: false, tokenBudget: 10_000 },
       { message, partial: true, tokenBudget: 10_000 },
       { message, partial: false, tokenBudget: 300 },
       { message, partial: true, tokenBudget: 300 },
     ]),
   )("resumes lifecycle-interrupted work with fresh maintenance capabilities ($partial, $tokenBudget): $message", async ({ message, partial, tokenBudget }) => {
-    const retired = vi.fn().mockImplementation(async () => { throw hostRejection(message); });
+    const retired = vi.fn().mockImplementation(async () => hostLifecycleOutcome(message));
     if (partial) retired.mockResolvedValueOnce({ text: "prepared before retirement" });
     const pluginComplete = vi.fn(async () => { throw new Error("must use call-bound capability"); });
     const { api, getFactory, dbPath } = buildApi({
@@ -516,12 +651,19 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
         sessionId, sessionFile,
         runtimeContext: { allowDeferredCompactionExecution: true, tokenBudget, llm: { complete } },
       });
+      const preempted = tokenBudget === 300 &&
+        (message === HOST_ABORT_MESSAGE || message === HOST_ABORTED_RESULT_MESSAGE);
       for (let attempt = 0; attempt <= MAX_PENDING_NODE_RETRIES; attempt++) {
         const debt = await maintenanceStore.getConversationCompactionMaintenance(conversationId);
-        if (debt?.nextAttemptAfter) vi.setSystemTime(debt.nextAttemptAfter.getTime() + 1);
+        if (!preempted && debt?.nextAttemptAfter) vi.setSystemTime(debt.nextAttemptAfter.getTime() + 1);
         const callsBefore = retired.mock.calls.length;
         const result = await maintain(retired);
         const publishesPrefix = partial && tokenBudget === 300 && attempt === 1;
+        if (preempted && !publishesPrefix) {
+          expect(await maintenanceStore.getConversationCompactionMaintenance(conversationId))
+            .toMatchObject({ pending: true, running: false, retryAttempts: 0,
+              lastFailureSummary: null, nextAttemptAfter: null });
+        }
         expect(result.reason).toContain(publishesPrefix ? "pending summaries published" : message);
         expect(retired.mock.calls.length - callsBefore).toBe(
           publishesPrefix ? 0 : partial && attempt === 0 ? 2 : 1,
@@ -549,7 +691,7 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
       expect(await engine.getConversationStore().getMessages(conversationId)).toEqual(sources);
       const debt = await maintenanceStore.getConversationCompactionMaintenance(conversationId);
       if (tokenBudget === 300) expect(debt?.pending).toBe(true);
-      if (debt?.nextAttemptAfter) vi.setSystemTime(debt.nextAttemptAfter.getTime() + 1);
+      if (!preempted && debt?.nextAttemptAfter) vi.setSystemTime(debt.nextAttemptAfter.getTime() + 1);
       const callsBeforeRecovery = retired.mock.calls.length;
       const fresh = vi.fn().mockResolvedValue({ text: "proper fresh summary" });
       await maintain(fresh);
@@ -569,6 +711,13 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
         if (partial) expect(nodes.map(node => node.content)).toContain("prepared before retirement");
       }
       expect(await engine.getConversationStore().getMessages(conversationId)).toEqual(sources);
+      if (preempted) {
+        expect(await maintenanceStore.getConversationCompactionMaintenance(conversationId))
+          .toMatchObject({ pending: false, retryAttempts: 0, nextAttemptAfter: null });
+        await maintain(fresh);
+        expect(await engine.getSummaryStore().getSummariesByConversation(conversationId)).toEqual(summaries);
+        expect(await engine.getConversationStore().getMessages(conversationId)).toEqual(sources);
+      }
       const logs = [api.logger.warn, api.logger.error].flatMap(log => vi.mocked(log).mock.calls).flat().join(" ");
       expect(logs).not.toContain("ALL PROVIDERS EXHAUSTED");
       expect(logs).not.toContain("Check provider keys and quotas");
@@ -584,8 +733,10 @@ describe("createLcmDependencies.complete runtime.llm bridge", () => {
     "Async work scope is closed",
     "Plugin inventory has retired; begin a new plugin operation.",
     RELOAD_ADMISSION_MESSAGE,
+    HOST_ABORT_MESSAGE,
+    HOST_ABORTED_RESULT_MESSAGE,
   ])("keeps pending work and logs one warning when background summarization hits: %s", async (message) => {
-    const retired = vi.fn().mockImplementation(async () => { throw hostRejection(message); });
+    const retired = vi.fn().mockImplementation(async () => hostLifecycleOutcome(message));
     const { api, getFactory, dbPath } = buildApi({
       runtimeLlmComplete: retired,
       pluginConfig: {

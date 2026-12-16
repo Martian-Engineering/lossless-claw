@@ -1,3 +1,5 @@
+import { getFileBackedDatabasePath } from "./db/connection.js";
+import { resolveBundledSearchWorkerUrl, SearchWorkerClient } from "./search/search-worker-client.js";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -23,7 +25,7 @@ import type {
   TranscriptEntryAnchor,
   TranscriptTurnAdmission,
 } from "./openclaw-bridge.js";
-import { ContextAssembler } from "./assembler.js";
+import { ContextAssembler, storedTimeMs } from "./assembler.js";
 import { CompactionEngine, type CompactionConfig } from "./compaction.js";
 import { BatchDeduplicator } from "./batch-dedup.js";
 import { CompactionGuards } from "./compaction-guards.js";
@@ -45,12 +47,13 @@ import { readRuntimeModelContext } from "./runtime-model.js";
 import type { LcmConfig } from "./db/config.js";
 import { getLcmDbFeatures } from "./db/features.js";
 import { runLcmMigrations } from "./db/migration.js";
+import { isSqliteBusyError } from "./db/sqlite-errors.js";
 import {
   createDelegatedExpansionGrant,
+  deferDelegatedExpansionGrantCleanup,
+  flushDeferredDelegatedExpansionGrantCleanups,
   getRuntimeExpansionAuthManager,
-  removeDelegatedExpansionGrantForSession,
   resolveDelegatedExpansionGrantId,
-  revokeDelegatedExpansionGrantForSession,
 } from "./expansion-auth.js";
 import { describeLogError, formatSessionLabel } from "./lcm-log.js";
 import {
@@ -92,6 +95,7 @@ import type {
   VisibleSessionTranscriptMessageEntry,
 } from "./types.js";
 import { estimateTokens, estimateSerializedMessagesTokens } from "./estimate-tokens.js";
+import { resolveFreshTailTokenCap } from "./fresh-tail.js";
 import { hashAgentMessageForAssemblyProtection, messagesHaveSameLiveCoverageSignature } from "./message-signatures.js";
 import {
   buildDeterministicFallbackSummary,
@@ -111,7 +115,7 @@ import {
 import { extractStableEventKey } from "./stable-event-key.js";
 import { describeAssembledPrefixChange, formatOverflowDiagnosticsForLog, shouldLogOverflowDiagnostics, type AssemblePrefixSnapshot, type BootstrapImportObservation } from "./assemble-debug.js";
 
-import { buildDegradedLiveAssembleResult, clampMessagesToSerializedBudget, SERIALIZED_OUTPUT_CLAMP_SAFETY_RATIO } from "./assemble-fallback.js";
+import { buildDegradedLiveAssembleResult, clampMessagesToSerializedBudget, SERIALIZED_OUTPUT_CLAMP_SAFETY_RATIO, type LiveWindowState } from "./assemble-fallback.js";
 import { resolveBootstrapMaxTokens } from "./bootstrap-budget.js";
 import { batchLooksLikeHeartbeatAckTurn, pruneHeartbeatOkTurns } from "./heartbeat-filter.js";
 import { appendUncoveredVolatileLiveInputsWithinBudget, isVolatileLiveInputMessage, resolveProtectedFreshTailAssembledIndexes, stripTrailingAssistantPrefill } from "./live-coverage.js";
@@ -121,6 +125,7 @@ import { PROMPT_RECALL_MAX_MESSAGES, PROMPT_RECALL_SEARCH_CANDIDATE_LIMIT, build
 import { estimateAgentMessageTokens, extractRuntimePromptTokenCount } from "./token-accounting.js";
 import { asRecord, formatDurationMs, resolvePositiveInteger } from "./value-utils.js";
 import { extractOpenClawSenderMetadata } from "./openclaw-sender-metadata.js";
+import { serializeCanonicalTurnPayload } from "./turn-advancement-hash.js";
 
 type AgentMessage = Parameters<ContextEngine["ingest"]>[0]["message"];
 const LOSSLESS_AGENT_RUN_REQUIRED_HOST_CAPABILITIES: ContextEngineHostCapability[] = [
@@ -170,28 +175,14 @@ type PostTurnCompactionParams = {
   legacyCompactionParams?: Record<string, unknown>;
 };
 
-/** JSON.stringify semantics with stable object-key ordering for retry identity. */
-function canonicalizeTurnPayload(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((entry) => canonicalizeTurnPayload(entry));
-  }
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .filter(([, entry]) => entry !== undefined)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, entry]) => [key, canonicalizeTurnPayload(entry)]),
-    );
-  }
-  return value;
-}
-
 /** Build the current receipt hash or the beta.1 hash needed for upgrade retries. */
 function buildTurnAdvancementPayloadHash(
   params: CommitTurnParams,
   legacyPrePromptMessageCount?: number,
 ): string {
-  const canonicalPayload = canonicalizeTurnPayload({
+  // Iterative so deeply nested payloads hash instead of overflowing the stack;
+  // the serialized bytes match the original recursive canonicalization.
+  const serializedPayload = serializeCanonicalTurnPayload({
     admission: params.admission,
     isHeartbeat: params.isHeartbeat === true,
     messages: params.messages,
@@ -202,7 +193,7 @@ function buildTurnAdvancementPayloadHash(
     sessionKey: params.sessionKey,
     terminal: params.terminal,
   });
-  return createHash("sha256").update(JSON.stringify(canonicalPayload)).digest("hex");
+  return createHash("sha256").update(serializedPayload).digest("hex");
 }
 
 function assertValidTurnAdvancement(params: CommitTurnParams): void {
@@ -254,6 +245,7 @@ const HOST_SESSION_END_REASON_DELETED = "deleted";
 const HOST_SESSION_END_REASON_RESET = "reset";
 const CONTEXT_ENGINE_PROJECTION_EPOCH_VERSION = "summary-prefix-v1";
 const DEFERRED_ASSEMBLY_PRESSURE_RATIO = 0.75;
+const MAX_TRACKED_LIVE_WINDOWS = 1_024;
 const PENDING_SUMMARY_MODEL_UNAVAILABLE_REASON = "pending summary model unavailable";
 type CompactionExecutionParams = {
   /** Authoritative forced-recovery snapshot is fully reconciled. */
@@ -272,6 +264,8 @@ type CompactionExecutionParams = {
   runtimeSettings?: ContextEngineRuntimeSettings;
   /** Back-compat param name. */
   legacyParams?: Record<string, unknown>;
+  /** Host-reported compaction reason; "manual" means an operator asked. */
+  reason?: string;
   /** Force compaction even if below threshold */
   force?: boolean;
   /** Host cancellation for long compactions; committed passes are kept. */
@@ -279,6 +273,18 @@ type CompactionExecutionParams = {
   /** Refreshes the host compaction idle timeout after each committed pass. */
   onProgress?: () => void;
 };
+/** OpenClaw's /compact sends reason "manual"; /lcm compact sets runtimeContext.manualCompaction. */
+function isManualCompactionRequest(params: {
+  reason?: string;
+  runtimeContext?: Record<string, unknown>;
+  legacyParams?: Record<string, unknown>;
+}): boolean {
+  return (
+    params.reason === "manual" ||
+    (asRecord(params.runtimeContext) ?? asRecord(params.legacyParams))?.manualCompaction === true
+  );
+}
+
 type ContextEngineMaintenanceRuntimeContext = Record<string, unknown> & {
   allowDeferredCompactionExecution?: boolean;
 };
@@ -444,7 +450,6 @@ function describeTranscriptSyncOutcome(outcome: TranscriptSyncOutcome): string {
 // ── LcmContextEngine ────────────────────────────────────────────────────────
 
 
-
 export class LcmContextEngine implements ContextEngine {
   readonly info: ContextEngineInfo;
 
@@ -483,6 +488,7 @@ export class LcmContextEngine implements ContextEngine {
   private assembler: ContextAssembler;
   private compaction: CompactionEngine;
   private retrieval: RetrievalEngine;
+  private readonly searchWorker: SearchWorkerClient | null;
   private readonly db: DatabaseSync;
   private migrated = false;
   private readonly fts5Available: boolean = false;
@@ -494,11 +500,17 @@ export class LcmContextEngine implements ContextEngine {
   >();
   private deferredCompactionDrains = new Set<string>();
   private pendingSummaryPreparationDrains = new Set<string>();
+  // Bounded live-window heads per conversation, so live fallbacks keep the
+  // provider prompt prefix stable across tool-loop requests.
+  private liveWindows = new Map<number, LiveWindowState>();
   // Data-only requests. The host's background maintain() call owns execution;
   // never capture a foreground async scope or call-bound LLM capability here.
   private maintenanceRequests = new Map<string, DeferredCompactionDebtDrainParams>();
   private previousAssembledMessagesByConversation = new Map<number, AssemblePrefixSnapshot>();
   private recentBootstrapImportsByConversation = new Map<number, BootstrapImportObservation>();
+  // Latest uncapped host prompt allowance per conversation in this engine, for
+  // lifecycle calls (for example commitTurn) whose host omits a current budget.
+  private lastHostTokenBudgetByConversation = new Map<number, number>();
   private deps: LcmDependencies;
 
   // ── Circuit breaker + summary spend guard ───────────────────────────────
@@ -635,6 +647,11 @@ export class LcmContextEngine implements ContextEngine {
       },
     });
     this.summaryStore = new SummaryStore(this.db, { fts5Available: this.fts5Available });
+    this.searchWorker = this.createSearchWorker();
+    if (this.searchWorker) {
+      this.conversationStore.setSearchExecutor(this.searchWorker);
+      this.summaryStore.setSearchExecutor(this.searchWorker);
+    }
     this.pendingSummaryStore = new PendingSummaryStore(this.db);
     this.largeFileInterceptor = new LargeFileInterceptor(
       this.config,
@@ -660,6 +677,8 @@ export class LcmContextEngine implements ContextEngine {
           replayKeyStore: this.userReplayKeyStore,
           gapStore: new TranscriptGapStore(this.db),
           log: this.deps.log,
+          matchHostDeliveredAssistantId: (conversationId, message) =>
+            this.batchDeduplicator.matchHostDeliveredAssistantId(conversationId, message),
         })
       : null;
     this.telemetryRecorder = new CompactionTelemetryRecorder(
@@ -966,8 +985,32 @@ export class LcmContextEngine implements ContextEngine {
     return undefined;
   }
 
+  /** Remember the latest host-supplied allowance for a conversation (bounded LRU). */
+  private rememberHostTokenBudget(conversationId: number, tokenBudget: number): void {
+    this.lastHostTokenBudgetByConversation.delete(conversationId);
+    this.lastHostTokenBudgetByConversation.set(conversationId, tokenBudget);
+    while (this.lastHostTokenBudgetByConversation.size > MAX_PREVIOUS_ASSEMBLED_SNAPSHOTS) {
+      const oldestConversationId = this.lastHostTokenBudgetByConversation.keys().next().value;
+      if (typeof oldestConversationId !== "number") {
+        break;
+      }
+      this.lastHostTokenBudgetByConversation.delete(oldestConversationId);
+    }
+  }
+
+  /** Return the latest host-supplied allowance for a conversation and mark it recently used. */
+  private recallHostTokenBudget(conversationId: number): number | undefined {
+    const tokenBudget = this.lastHostTokenBudgetByConversation.get(conversationId);
+    if (tokenBudget !== undefined) {
+      this.lastHostTokenBudgetByConversation.delete(conversationId);
+      this.lastHostTokenBudgetByConversation.set(conversationId, tokenBudget);
+    }
+    return tokenBudget;
+  }
+
   /** A fresh host allowance supersedes debt's historical evaluation budget. */
   private resolveDeferredCompactionTokenBudget(params: {
+    conversationId: number;
     tokenBudget: number;
     currentTokenBudget?: number;
     runtimeSettings?: ContextEngineRuntimeSettings;
@@ -977,10 +1020,11 @@ export class LcmContextEngine implements ContextEngine {
       tokenBudget: params.currentTokenBudget,
       runtimeSettings: params.runtimeSettings,
       runtimeContext: params.runtimeContext,
-    });
-    // No current host allowance: retain the conservative legacy/debt fallback.
-    // In particular, an engine restart must not turn an old small-model debt
-    // budget into the larger default simply because the in-memory queue is gone.
+    }) ?? this.recallHostTokenBudget(params.conversationId);
+    // No current or remembered host allowance: retain the conservative
+    // legacy/debt fallback. In particular, an engine restart must not turn an
+    // old small-model debt budget into the larger default simply because the
+    // in-memory state is gone.
     return this.applyAssemblyBudgetCap(currentHostBudget ?? (
       recordedTokenBudget != null
         ? Math.min(params.tokenBudget, recordedTokenBudget)
@@ -1532,7 +1576,7 @@ export class LcmContextEngine implements ContextEngine {
     conversationId: number;
     sessionId: string;
     sessionKey?: string;
-    result: CompactResult & { pending?: boolean; exhausted?: boolean };
+    result: CompactResult & { hostPreempted?: boolean; pending?: boolean; exhausted?: boolean };
     publicationPressureRemains?: boolean;
     publicationOnly?: boolean;
   }): Promise<void> {
@@ -1556,7 +1600,8 @@ export class LcmContextEngine implements ContextEngine {
       clearTokenObservations: result.compacted,
       // A publication check that cannot advance is not a successful retry of
       // the provider operation that established the failure and cooldown.
-      preserveRetryState: params.publicationOnly === true && result.ok && !result.compacted && keepPending,
+      preserveRetryState: result.hostPreempted === true ||
+        (params.publicationOnly === true && result.ok && !result.compacted && keepPending),
       ...(backoff ? { nextAttemptAfter: backoff } : {}),
     });
     // Queued requests carry the same pre-publication observation as the durable
@@ -1580,13 +1625,14 @@ export class LcmContextEngine implements ContextEngine {
     runtimeSettings?: ContextEngineRuntimeSettings;
     legacyParams?: Record<string, unknown>;
     customInstructions?: string;
+    reason?: string;
     force?: boolean;
     sessionQueueHeld?: boolean;
     maxPendingSteps?: number;
     publishPolicy?: PendingCompactionPublishPolicy;
     abortSignal?: AbortSignal;
     onProgress?: () => void;
-  }): Promise<CompactResult & { pending?: boolean }> {
+  }): Promise<CompactResult & { hostPreempted?: boolean; pending?: boolean }> {
     const breakerScope = this.resolveSessionQueueKey(params.sessionId, params.sessionKey);
     const publicationOnly = params.publishPolicy === "publish-ready-only";
     // Publication consumes prepared work without resolving a model or spending
@@ -1601,8 +1647,7 @@ export class LcmContextEngine implements ContextEngine {
         if (publication.compacted) return publication;
       }
     }
-    const pendingManualCompaction =
-      (asRecord(params.runtimeContext) ?? asRecord(params.legacyParams))?.manualCompaction === true;
+    const pendingManualCompaction = isManualCompactionRequest(params);
     const allowEmergencyFallback = params.force === true || pendingManualCompaction;
     const resolvedSummarizer = publicationOnly ? {
       summarize: async () => {
@@ -1679,6 +1724,10 @@ export class LcmContextEngine implements ContextEngine {
       params.contextThresholdOverride?.freshTailCount ?? this.config.freshTailCount;
     const pendingLeafChunkTokens =
       params.contextThresholdOverride?.leafChunkTokens ?? this.config.leafChunkTokens;
+    const pendingFreshTailCap = resolveFreshTailTokenCap(
+      this.config.freshTailMaxTokens,
+      params.tokenBudget,
+    );
     const coordinator = new PendingCompactionCoordinator({
       conversationStore: this.conversationStore,
       summaryStore: this.summaryStore,
@@ -1689,7 +1738,8 @@ export class LcmContextEngine implements ContextEngine {
       ...(withPublishLock ? { withPublishLock } : {}),
       config: {
         freshTailCount: pendingFreshTailCount,
-        freshTailMaxTokens: this.config.freshTailMaxTokens,
+        freshTailMaxTokens: pendingFreshTailCap.maxTokens,
+        freshTailMinMessages: pendingFreshTailCap.minMessages,
         leafChunkTokens: pendingLeafChunkTokens,
         condensedMinFanout: this.config.condensedMinFanout,
         condensedMinSourceTokens: this.resolvePendingCondensedMinSourceTokens(),
@@ -1752,9 +1802,16 @@ export class LcmContextEngine implements ContextEngine {
             ? "provider auth failure after partial compaction"
             : "provider auth failure"
           : lastResult.failureSummary;
+        // A foreground handoff can reach the completion bridge without an
+        // aborted maintenance signal. The worker has already released its claim.
+        // Keep shutdown, reload and ordinary provider failures on their own path.
+        const hostPreempted = lastResult.lifecycleInterrupted === true &&
+          (lastResult.failureSummary === "runtime.llm.complete was aborted by the host" ||
+           lastResult.failureSummary === "Session maintenance yielded to a foreground turn");
         return {
           ok: false,
           compacted: false,
+          ...(hostPreempted ? { hostPreempted: true } : {}),
           reason: failureReason,
           error: lastResult.failureSummary,
           result: lastResult,
@@ -1823,6 +1880,7 @@ export class LcmContextEngine implements ContextEngine {
             legacyParams: params.legacyParams,
             customInstructions: params.customInstructions,
             compactionTarget: params.compactionTarget,
+            reason: params.reason,
             force: params.force === true,
             abortSignal: params.abortSignal,
             onProgress: params.onProgress,
@@ -1863,6 +1921,22 @@ export class LcmContextEngine implements ContextEngine {
       reason: "pending summary work remains",
       result: lastResult,
     };
+  }
+
+  /** Return the live-window state for a conversation, retaining the most recent ones. */
+  private getLiveWindowState(conversationId: number): LiveWindowState {
+    let state = this.liveWindows.get(conversationId);
+    if (state) {
+      this.liveWindows.delete(conversationId);
+    } else {
+      state = {};
+      if (this.liveWindows.size >= MAX_TRACKED_LIVE_WINDOWS) {
+        const oldest = this.liveWindows.keys().next().value;
+        if (oldest !== undefined) this.liveWindows.delete(oldest);
+      }
+    }
+    this.liveWindows.set(conversationId, state);
+    return state;
   }
 
   /** Publish ready work, then prepare at most one bounded pass before eviction. */
@@ -2029,12 +2103,7 @@ export class LcmContextEngine implements ContextEngine {
     const { force = false } = params;
     const legacyParams = asRecord(params.runtimeContext) ?? params.legacyParams;
     const lp = legacyParams ?? {};
-    const manualCompactionRequested =
-      (
-        lp as {
-          manualCompaction?: unknown;
-        }
-      ).manualCompaction === true;
+    const manualCompactionRequested = isManualCompactionRequest(params);
     const forceCompaction = force || manualCompactionRequested;
     const resolvedTokenBudget = this.resolveTokenBudget({
       tokenBudget: params.tokenBudget,
@@ -2415,6 +2484,29 @@ export class LcmContextEngine implements ContextEngine {
         (isUnderTargetAfterSweep ||
           promptSafeAfterSweep ||
           (sweepResult.actionTaken && !isThresholdSweep));
+      // A manual request already forced the sweep, so a no-op means nothing
+      // outside the protected fresh tail was eligible. Say why after the
+      // outcome phrase hosts classify.
+      let manualNothingEligibleReason: string | undefined;
+      if (
+        manualCompactionRequested &&
+        !sweepResult.actionTaken &&
+        !sweepResult.authFailure &&
+        !thresholdSweepStoppedAtBudget &&
+        !thresholdSweepTranscriptWedge
+      ) {
+        const leaf = await this.compaction.evaluateLeafTrigger(
+          conversationId,
+          resolvedContextThreshold.leafChunkTokens,
+          tokenBudget,
+          resolvedContextThreshold.freshTailCount,
+        );
+        const outcome = isUnderTargetAfterSweep ? "already under target" : "nothing to compact";
+        manualNothingEligibleReason =
+          leaf.rawTokensOutsideTail === 0
+            ? `${outcome}: all raw messages are in the protected fresh tail and older summaries are not ready to condense`
+            : `${outcome}: ${leaf.rawTokensOutsideTail} raw tokens outside the protected fresh tail did not form a summarizable chunk`;
+      }
       const sweepReason = sweepResult.authFailure
         ? (sweepResult.actionTaken
             ? "provider auth failure after partial compaction"
@@ -2425,6 +2517,8 @@ export class LcmContextEngine implements ContextEngine {
             : "compacted but still over target"
         : sweepResult.actionTaken
           ? "compacted"
+          : manualNothingEligibleReason
+            ? manualNothingEligibleReason
           : isUnderTargetAfterSweep
             ? "already under target"
             : thresholdSweepTranscriptWedge
@@ -3120,16 +3214,24 @@ export class LcmContextEngine implements ContextEngine {
     }
 
     try {
-      const conversation = await this.conversationStore.getConversationForSession(params);
-      if (conversation) {
-        await this.pruneHeartbeatTurnsIfNeeded(
-          conversation.conversationId,
-          params.isHeartbeat === true ||
-            importedHeartbeatAck ||
-            batchLooksLikeHeartbeatAckTurn(runtimeTurnMessages),
-          "afterTurn",
-        );
-      }
+      // Pruning resequences context ordinals, so it must not interleave with
+      // compaction for the same session.
+      await this.withSessionQueue(
+        this.resolveSessionQueueKey(params.sessionId, params.sessionKey),
+        async () => {
+          const conversation = await this.conversationStore.getConversationForSession(params);
+          if (conversation) {
+            await this.pruneHeartbeatTurnsIfNeeded(
+              conversation.conversationId,
+              params.isHeartbeat === true ||
+                importedHeartbeatAck ||
+                batchLooksLikeHeartbeatAckTurn(runtimeTurnMessages),
+              "afterTurn",
+            );
+          }
+        },
+        { operationName: "afterTurn heartbeat prune", context: params.sessionLabel },
+      );
     } catch (err) {
       this.deps.log.warn(`[lcm] afterTurn: heartbeat pruning failed: ${describeLogError(err)}`);
     }
@@ -3353,14 +3455,23 @@ export class LcmContextEngine implements ContextEngine {
       changed: false, bytesFreed: 0, rewrittenEntries: 0, reason,
     });
     if (!conversation) return unchanged("conversation not found");
+    const hostTokenBudget = this.resolveTokenBudget({
+      runtimeSettings: params.runtimeSettings,
+      runtimeContext: params.runtimeContext,
+    });
+    if (hostTokenBudget !== undefined) {
+      this.rememberHostTokenBudget(conversation.conversationId, hostTokenBudget);
+    }
     if (!hostApprovedRuntimeMaintenance) return unchanged("no deferred maintenance work");
 
     const queued = this.maintenanceRequests.get(queueKey);
     const request = queued?.conversationId === conversation.conversationId ? queued : undefined;
-    const tokenBudget = this.applyAssemblyBudgetCap(this.resolveTokenBudget({
-      runtimeSettings: params.runtimeSettings,
-      runtimeContext: params.runtimeContext,
-    }) ?? request?.tokenBudget ?? 128_000);
+    const tokenBudget = this.applyAssemblyBudgetCap(
+      hostTokenBudget
+        ?? this.recallHostTokenBudget(conversation.conversationId)
+        ?? request?.tokenBudget
+        ?? 128_000,
+    );
     const currentTokenCount = this.normalizeObservedTokenCount(params.runtimeContext?.currentTokenCount)
       ?? request?.currentTokenCount;
     const outcome = unchanged("no deferred maintenance work");
@@ -3384,7 +3495,7 @@ export class LcmContextEngine implements ContextEngine {
       result = await this.drainDeferredCompactionDebtIfIdle(work);
     } else {
       const leaf = await this.compaction.evaluateLeafTrigger(
-        conversation.conversationId, this.config.leafChunkTokens,
+        conversation.conversationId, this.config.leafChunkTokens, tokenBudget,
       );
       if (!leaf.shouldCompact) return outcome;
       result = await this.drainPendingSummaryPreparationIfIdle(work);
@@ -3776,20 +3887,6 @@ export class LcmContextEngine implements ContextEngine {
   ): Promise<number | undefined> {
     const sessionLabel = formatSessionLabel(params.sessionId, params.sessionKey);
     const legacyParams = asRecord(params.runtimeContext) ?? asRecord(params.legacyCompactionParams);
-    const defaultTokenBudget = 128_000;
-    const resolvedTokenBudget = this.resolveTokenBudget({
-      tokenBudget: params.tokenBudget,
-      runtimeSettings: params.runtimeSettings,
-      runtimeContext: params.runtimeContext,
-      legacyParams,
-    });
-    const tokenBudget = this.applyAssemblyBudgetCap(resolvedTokenBudget ?? defaultTokenBudget);
-    if (resolvedTokenBudget === undefined) {
-      this.deps.log.warn(
-        `[lcm] ${params.phase}: tokenBudget not provided; using default ${defaultTokenBudget}`,
-      );
-    }
-
     const conversation = await this.conversationStore.getConversationForSession({
       sessionId: params.sessionId,
       sessionKey: params.sessionKey,
@@ -3817,6 +3914,31 @@ export class LcmContextEngine implements ContextEngine {
         `[lcm] ${params.phase}: conversation lookup missed ${sessionLabel}`,
       );
       return undefined;
+    }
+
+    const defaultTokenBudget = 128_000;
+    const hostTokenBudget = this.resolveTokenBudget({
+      tokenBudget: params.tokenBudget,
+      runtimeSettings: params.runtimeSettings,
+      runtimeContext: params.runtimeContext,
+      legacyParams,
+    });
+    if (hostTokenBudget !== undefined) {
+      this.rememberHostTokenBudget(conversation.conversationId, hostTokenBudget);
+    }
+    const lastHostTokenBudget = hostTokenBudget === undefined
+      ? this.recallHostTokenBudget(conversation.conversationId)
+      : undefined;
+    const currentTokenBudget = hostTokenBudget ?? lastHostTokenBudget;
+    const tokenBudget = this.applyAssemblyBudgetCap(currentTokenBudget ?? defaultTokenBudget);
+    if (lastHostTokenBudget !== undefined) {
+      this.deps.log.debug(
+        `[lcm] ${params.phase}: tokenBudget not provided; using last host budget ${lastHostTokenBudget} conversation=${conversation.conversationId} ${sessionLabel} tokenBudget=${tokenBudget}`,
+      );
+    } else if (currentTokenBudget === undefined) {
+      this.deps.log.warn(
+        `[lcm] ${params.phase}: tokenBudget not provided; using default ${defaultTokenBudget}`,
+      );
     }
 
     const recordCompactionRetry = async (
@@ -3943,7 +4065,7 @@ export class LcmContextEngine implements ContextEngine {
           sessionId: params.sessionId,
           sessionKey: params.sessionKey,
           tokenBudget,
-          currentTokenBudget: resolvedTokenBudget !== undefined ? tokenBudget : undefined,
+          currentTokenBudget: currentTokenBudget !== undefined ? tokenBudget : undefined,
           currentTokenCount: observedCurrentTokenCount,
           runtimeSettings: params.runtimeSettings,
           reason: "threshold",
@@ -3953,6 +4075,7 @@ export class LcmContextEngine implements ContextEngine {
         const leafDecision = await this.compaction.evaluateLeafTrigger(
           conversation.conversationId,
           this.config.leafChunkTokens,
+          tokenBudget,
         );
         this.deps.log.debug(
           `[lcm] pending-summary-prep: selected phase=${params.phase} conversation=${conversation.conversationId} ${sessionLabel} rawTokensOutsideTail=${leafDecision.rawTokensOutsideTail} threshold=${leafDecision.threshold} shouldPrepare=${leafDecision.shouldCompact}`,
@@ -4162,25 +4285,34 @@ export class LcmContextEngine implements ContextEngine {
       (params.isHeartbeat || batchLooksLikeHeartbeatAckTurn(newMessages))
     ) {
       try {
-        const conversation = await this.conversationStore.getConversationForSession({
-          sessionId,
-          sessionKey,
-        });
-        if (conversation) {
-          const pruned = await pruneHeartbeatOkTurns(this.conversationStore, conversation.conversationId, {
-            keepPoll: this.config.preserveHeartbeatPoll,
-          });
-          if (pruned > 0) {
-            const sessionContext = this.formatSessionLogContext({
-              conversationId: conversation.conversationId,
+        // Pruning resequences context ordinals, so it must not interleave with
+        // compaction for the same session.
+        await this.withSessionQueue(
+          this.resolveSessionQueueKey(sessionId, sessionKey),
+          async () => {
+            const conversation = await this.conversationStore.getConversationForSession({
               sessionId,
               sessionKey,
             });
-            this.deps.log.info(
-              `[lcm] afterTurn: pruned ${pruned} heartbeat ack messages for ${sessionContext}`,
-            );
-          }
-        }
+            if (!conversation) {
+              return;
+            }
+            const pruned = await pruneHeartbeatOkTurns(this.conversationStore, conversation.conversationId, {
+              keepPoll: this.config.preserveHeartbeatPoll,
+            });
+            if (pruned > 0) {
+              const sessionContext = this.formatSessionLogContext({
+                conversationId: conversation.conversationId,
+                sessionId,
+                sessionKey,
+              });
+              this.deps.log.info(
+                `[lcm] afterTurn: pruned ${pruned} heartbeat ack messages for ${sessionContext}`,
+              );
+            }
+          },
+          { operationName: "afterTurn heartbeat prune", context: sessionLabel },
+        );
       } catch (err) {
         this.deps.log.warn(
           `[lcm] afterTurn: heartbeat pruning failed: ${describeLogError(err)}`,
@@ -4229,6 +4361,7 @@ export class LcmContextEngine implements ContextEngine {
     const normalizedCoverageText = normalizePromptRecallText(coverageText);
 
     const renderedMatches: string[] = [];
+    let newestMatchMs = 0;
     const seenMatchKeys = new Set<string>();
     for (const identifier of identifiers) {
       if (findPromptRecallIdentifierIndex(normalizedCoverageText, identifier) >= 0) {
@@ -4262,6 +4395,7 @@ export class LcmContextEngine implements ContextEngine {
           continue;
         }
         seenMatchKeys.add(seenMatchKey);
+        newestMatchMs = Math.max(newestMatchMs, storedTimeMs(stored.createdAt));
         renderedMatches.push(
           renderPromptRecallMessage({
             identifier,
@@ -4289,7 +4423,12 @@ export class LcmContextEngine implements ContextEngine {
       "</lossless_claw_prompt_recall>",
     ].join("\n");
     return {
-      message: { role: "user", content } as AgentMessage,
+      message: {
+        role: "user",
+        content,
+        // The newest quoted snippet's stored time keeps the cue deterministic.
+        timestamp: newestMatchMs,
+      } as AgentMessage,
       tokenCount: estimateTokens(content),
       matchedMessages: renderedMatches.length,
     };
@@ -4375,6 +4514,14 @@ export class LcmContextEngine implements ContextEngine {
     runtimeContext?: Record<string, unknown>;
     runtimeSettings?: ContextEngineRuntimeSettings;
   }): Promise<AssembleResult> {
+    if (
+      this.config.hostFallbackMode === "capture-only" &&
+      params.runtimeSettings?.executionHost?.id?.startsWith("cli:")
+    ) {
+      // CLI hosts own their history; the plugin wrapper still supplies memory instructions.
+      return { messages: [], estimatedTokens: 0 };
+    }
+
     let liveMessages = params.messages;
     // Return a new fallback array so the runtime hook treats this as assembled
     // context, and strip assistant prefill tails from fallback-only paths.
@@ -4475,12 +4622,16 @@ export class LcmContextEngine implements ContextEngine {
         }
       }
 
+      const hostTokenBudget = this.resolveTokenBudget({
+        tokenBudget: params.tokenBudget,
+        runtimeSettings: params.runtimeSettings,
+        runtimeContext: params.runtimeContext,
+      });
+      if (hostTokenBudget !== undefined) {
+        this.rememberHostTokenBudget(conversation.conversationId, hostTokenBudget);
+      }
       const tokenBudget = this.applyAssemblyBudgetCap(
-        typeof params.tokenBudget === "number" &&
-        Number.isFinite(params.tokenBudget) &&
-        params.tokenBudget > 0
-          ? Math.floor(params.tokenBudget)
-          : 128_000,
+        this.normalizeObservedTokenCount(params.tokenBudget) ?? 128_000,
       );
       const resolvedContextThreshold = this.contextThresholdResolver.resolve({
         sessionKey: params.sessionKey,
@@ -4587,6 +4738,7 @@ export class LcmContextEngine implements ContextEngine {
           messages: fallback.messages,
           tokenBudget,
           preserveSubstantiveAssistantTail: hostDeliversCurrentTurnSeparately,
+          liveWindow: this.getLiveWindowState(conversation.conversationId),
         });
         if (clamp.clamped || clamp.overBudget) {
           this.deps.log.warn(
@@ -4608,6 +4760,7 @@ export class LcmContextEngine implements ContextEngine {
           tokenBudget,
           preserveSubstantiveAssistantTail: hostDeliversCurrentTurnSeparately,
           contextProjection,
+          liveWindow: this.getLiveWindowState(conversation.conversationId),
         });
         this.deps.log.warn(
           `[lcm] assemble: degraded live fallback conversation=${conversation.conversationId} ${sessionLabel} reason=${coverageTrailsLive ? "coverage-trails-live" : foregroundRelief.reason} pressure=${foregroundRelief.pressure} tokenBudget=${tokenBudget} estimatedTokens=${degraded.estimatedTokens}`,
@@ -4995,6 +5148,8 @@ export class LcmContextEngine implements ContextEngine {
     runtimeSettings?: ContextEngineRuntimeSettings;
     /** Back-compat param name. */
     legacyParams?: Record<string, unknown>;
+    /** Why OpenClaw requested compaction; "manual" is an operator's /compact. */
+    reason?: string;
     /** Force compaction even if below threshold */
     force?: boolean;
     /** Host cancellation (run abort or compaction safety timeout). */
@@ -5083,6 +5238,7 @@ export class LcmContextEngine implements ContextEngine {
           runtimeContext: params.runtimeContext,
           runtimeSettings: params.runtimeSettings,
           legacyParams: params.legacyParams,
+          reason: params.reason,
           force: params.force,
           sessionQueueHeld: true,
           maxPendingSteps: manualPendingStepCap,
@@ -5139,6 +5295,8 @@ export class LcmContextEngine implements ContextEngine {
         ? Math.floor(params.ttlMs)
         : undefined;
 
+    await this.flushDelegatedGrantCleanups("prepareSubagentSpawn");
+
     // Inherit scope from parent grant if one exists (prevents privilege escalation)
     const parentGrantId = resolveDelegatedExpansionGrantId(parentSessionKey);
     const parentGrant = parentGrantId
@@ -5160,19 +5318,35 @@ export class LcmContextEngine implements ContextEngine {
       ? parentGrant.allowedSummaryIds
       : undefined;
 
-    createDelegatedExpansionGrant({
-      delegatedSessionKey: childSessionKey,
-      issuerSessionId: parentSessionKey,
-      allowedConversationIds: [conversationId],
-      allowedSummaryIds: childAllowedSummaryIds,
-      tokenCap: childTokenCap,
-      maxDepth: childMaxDepth,
-      ttlMs,
-    });
+    try {
+      await createDelegatedExpansionGrant({
+        delegatedSessionKey: childSessionKey,
+        issuerSessionId: parentSessionKey,
+        allowedConversationIds: [conversationId],
+        allowedSummaryIds: childAllowedSummaryIds,
+        tokenCap: childTokenCap,
+        maxDepth: childMaxDepth,
+        ttlMs,
+      });
+    } catch (error) {
+      if (!isSqliteBusyError(error)) {
+        throw error;
+      }
+      // Spawning without a grant is the fail-closed direction: delegated
+      // retrieval tools refuse sub-agent sessions that have no grant. Any
+      // earlier binding for this key is superseded, so stop resolving it and
+      // revoke it once the database is writable.
+      deferDelegatedExpansionGrantCleanup(childSessionKey, { revoke: true, removeBinding: true });
+      this.deps.log.warn(
+        `[lcm] prepareSubagentSpawn: spawning child=${childSessionKey} without a delegated expansion grant; database busy: ${describeLogError(error)}`,
+      );
+      return undefined;
+    }
 
     return {
-      rollback: () => {
-        revokeDelegatedExpansionGrantForSession(childSessionKey, { removeBinding: true });
+      rollback: async () => {
+        deferDelegatedExpansionGrantCleanup(childSessionKey, { revoke: true, removeBinding: true });
+        await this.flushDelegatedGrantCleanups("prepareSubagentSpawn rollback");
       },
     };
   }
@@ -5194,16 +5368,55 @@ export class LcmContextEngine implements ContextEngine {
 
     switch (params.reason) {
       case "deleted":
-        revokeDelegatedExpansionGrantForSession(childSessionKey, { removeBinding: true });
+        deferDelegatedExpansionGrantCleanup(childSessionKey, { revoke: true, removeBinding: true });
         break;
       case "completed":
-        revokeDelegatedExpansionGrantForSession(childSessionKey);
+        deferDelegatedExpansionGrantCleanup(childSessionKey, { revoke: true, removeBinding: false });
         break;
       case "released":
       case "swept":
-        removeDelegatedExpansionGrantForSession(childSessionKey);
+        deferDelegatedExpansionGrantCleanup(childSessionKey, { revoke: false, removeBinding: true });
         break;
     }
+    await this.flushDelegatedGrantCleanups("onSubagentEnded");
+  }
+
+  /**
+   * Apply queued delegated grant cleanups. Queued keys resolve as unbound until
+   * their cleanup lands. A busy or locked database leaves the rest queued for
+   * the next subagent hook and logs a warning instead of throwing; the stored
+   * grants still expire at their TTL.
+   */
+  private async flushDelegatedGrantCleanups(operation: string): Promise<void> {
+    const blocked = await flushDeferredDelegatedExpansionGrantCleanups();
+    if (blocked) {
+      this.deps.log.warn(
+        `[lcm] ${operation}: deferring delegated expansion grant cleanup for child=${blocked.sessionKey} (${blocked.pending} pending); database busy: ${describeLogError(blocked.error)}`,
+      );
+    }
+  }
+
+  /**
+   * Run searches on a worker thread with its own read-only connection when the
+   * database is file-backed and the bundled worker entry is present. In-memory
+   * databases and unbundled source runs search in-process.
+   */
+  private createSearchWorker(): SearchWorkerClient | null {
+    const databasePath = getFileBackedDatabasePath(this.config.databasePath);
+    const workerUrl = resolveBundledSearchWorkerUrl();
+    if (!databasePath || !workerUrl) {
+      return null;
+    }
+    return new SearchWorkerClient({
+      workerUrl,
+      databasePath,
+      fts5Available: this.fts5Available,
+    });
+  }
+
+  /** Stop the search worker thread. Called when the plugin releases its database. */
+  async closeSearchWorker(): Promise<void> {
+    await this.searchWorker?.close();
   }
 
   async dispose(): Promise<void> {
