@@ -452,7 +452,11 @@ function reasoningBlockFromPart(part: MessagePartRecord, rawType?: string): unkn
 }
 
 /** @internal Exported for testing only. */
-export function toolCallBlockFromPart(part: MessagePartRecord, rawType?: string): unknown {
+export function toolCallBlockFromPart(
+  part: MessagePartRecord,
+  rawType?: string,
+  thoughtSignature?: unknown,
+): unknown {
   const type =
     rawType === "function_call" ||
     rawType === "functionCall" ||
@@ -464,6 +468,9 @@ export function toolCallBlockFromPart(part: MessagePartRecord, rawType?: string)
       : "toolCall";
   const input = parseStoredValue(part.toolInput);
   const block: Record<string, unknown> = { type };
+  if (typeof thoughtSignature === "string" && thoughtSignature.length > 0) {
+    block.thoughtSignature = thoughtSignature;
+  }
 
   if (type === "function_call") {
     if (typeof part.toolCallId === "string" && part.toolCallId.length > 0) {
@@ -595,7 +602,7 @@ function toRuntimeRole(
  * Reconstruct a runtime content block from a stored message part.
  *
  * `messageHasStoredModelIdentity` is the message-level gate for preserving
- * provider-issued thinking signatures (the host's transformMessages then
+ * provider-issued thinking and tool-call signatures (the host's transformMessages then
  * applies its own same-model replay policy). Identity is persisted on
  * ordinal-0 metadata only, so callers that reconstruct a whole message pass
  * the message-level decision in; callers default to the per-part check so a
@@ -609,13 +616,16 @@ export function blockFromPart(
 ): unknown {
   const hasModelIdentity = messageHasStoredModelIdentity ?? hasStoredModelIdentity(part);
   const metadata = getPartMetadata(part);
-  if (metadata.raw && typeof metadata.raw === "object") {
+  const rawRecord =
+    metadata.raw && typeof metadata.raw === "object"
+      ? (metadata.raw as Record<string, unknown>)
+      : undefined;
+  if (rawRecord) {
     // Don't return raw for tool call/result blocks — they need to go through
     // toolCallBlockFromPart/toolResultBlockFromPart which properly normalize
     // arguments (stringify if object) and format for the target provider.
     // Returning raw here causes arguments to be passed as a JS object instead
     // of a JSON string, which breaks xAI/OpenAI Chat Completions API (422).
-    const rawRecord = metadata.raw as Record<string, unknown>;
     const rawType =
       typeof rawRecord.type === "string" ? rawRecord.type : metadata.rawType;
     if (
@@ -702,17 +712,12 @@ export function blockFromPart(
   if (part.partType === "reasoning") {
     return reasoningBlockFromPart(part, metadata.rawType);
   }
+  const thoughtSignature = hasModelIdentity ? rawRecord?.thoughtSignature : undefined;
   if (part.partType === "tool") {
     if (metadata.originalRole === "toolResult" || metadata.rawType === "function_call_output") {
-      return toolResultBlockFromPart(
-        part,
-        metadata.rawType,
-        metadata.raw && typeof metadata.raw === "object"
-          ? (metadata.raw as Record<string, unknown>)
-          : undefined,
-      );
+      return toolResultBlockFromPart(part, metadata.rawType, rawRecord);
     }
-    return toolCallBlockFromPart(part, metadata.rawType);
+    return toolCallBlockFromPart(part, metadata.rawType, thoughtSignature);
   }
   if (
     metadata.rawType === "function_call" ||
@@ -722,20 +727,14 @@ export function blockFromPart(
     metadata.rawType === "toolUse" ||
     metadata.rawType === "toolCall"
   ) {
-    return toolCallBlockFromPart(part, metadata.rawType);
+    return toolCallBlockFromPart(part, metadata.rawType, thoughtSignature);
   }
   if (
     metadata.rawType === "function_call_output" ||
     metadata.rawType === "tool_result" ||
     metadata.rawType === "toolResult"
   ) {
-    return toolResultBlockFromPart(
-      part,
-      metadata.rawType,
-      metadata.raw && typeof metadata.raw === "object"
-        ? (metadata.raw as Record<string, unknown>)
-        : undefined,
-    );
+    return toolResultBlockFromPart(part, metadata.rawType, rawRecord);
   }
   if (part.partType === "text") {
     return { type: "text", text: part.textContent ?? "" };
@@ -772,7 +771,7 @@ export function contentFromParts(
     return fallbackContent;
   }
 
-  // Message-level signature-preservation gate: a signature-bearing thinking
+  // Message-level signature-preservation gate: a signature-bearing content
   // block may sit at any ordinal, but identity is persisted on ordinal-0
   // metadata, so the decision must see the whole part set.
   const messageHasStoredModelIdentity =
