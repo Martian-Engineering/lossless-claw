@@ -19,6 +19,7 @@ import { buildMessageParts, hasPersistableMessageRole, toStoredMessage, toStored
 import { extractOpenClawSenderMetadata } from "./openclaw-sender-metadata.js";
 import type { ConversationStore } from "./store/conversation-store.js";
 import { buildMessageIdentityHash } from "./store/message-identity.js";
+import { textBlockFallbackToolCallId } from "./structured-anchor-identity.js";
 import type {
   ContentMatchCandidate,
   StoredTranscriptRow,
@@ -151,6 +152,7 @@ export type TranscriptDeltaSyncDeps = {
   replayKeyStore: UserReplayKeyStore;
   gapStore: TranscriptGapStore;
   log: LcmDependencies["log"];
+  matchesPersistedAnchor: (messageId: number, message: AgentMessage) => Promise<boolean>;
   matchHostDeliveredAssistantId?: (conversationId: number, message: AgentMessage) => Promise<number | null>;
   yieldToEventLoop?: () => Promise<void>;
 };
@@ -196,23 +198,29 @@ export function messageFromVisibleEntry(entry: VisibleSessionTranscriptMessageEn
 }
 
 /**
- * Suffix content-match key for an entry: the identity hash the store would
+ * Suffix content-match keys for an entry: the identity hash the store would
  * compute for its stored role/content plus the tool-call ids its stored parts
- * would carry. Null for non-persisted roles and non-distinguishing entries.
+ * would carry. Empty for non-persisted roles and non-distinguishing entries.
  */
-function contentMatchKeyForEntry(entry: VisibleSessionTranscriptMessageEntry): string | null {
+function contentMatchKeysForEntry(entry: VisibleSessionTranscriptMessageEntry): string[] {
   if (!hasPersistableMessageRole(entry.message)) {
-    return null;
+    return [];
   }
   const { role, content } = toStoredMessageIdentity(entry.message);
-  const toolCallIds = buildMessageParts({ sessionId: "", message: entry.message, fallbackContent: content }).flatMap(
-    (part) => (part.toolCallId ? [part.toolCallId] : []),
-  );
-  return contentMatchKey({
-    identityHash: buildMessageIdentityHash(role, content),
-    toolCallIds,
-    hasContent: content.trim().length > 0,
-  });
+  const parts = buildMessageParts({ sessionId: "", message: entry.message, fallbackContent: content });
+  const key = (legacy: boolean) =>
+    contentMatchKey({
+      identityHash: buildMessageIdentityHash(role, content),
+      toolCallIds: parts.flatMap((part) =>
+        part.toolCallId && !(legacy && textBlockFallbackToolCallId(part) === part.toolCallId)
+          ? [part.toolCallId]
+          : [],
+      ),
+      hasContent: content.trim().length > 0,
+    });
+  // Rows stored before the text-block id fallback keyed without those ids;
+  // payload proof still gates the claim.
+  return [...new Set([key(false), key(true)])].filter((value): value is string => value !== null);
 }
 
 /** Scanned index of `request.importFromEntryId`, or -1 when absent or not visible. */
@@ -570,12 +578,14 @@ export class TranscriptDeltaSync {
             ? Math.max(1, toStoredMessage(entry.message).tokenCount)
             : 0;
         }
-        const key = matcher.isEmpty ? null : contentMatchKeyForEntry(entry);
-        let row = key ? matcher.claim(key) : null;
-        if (!row && !matcher.isEmpty && this.deps.matchHostDeliveredAssistantId) {
-          const hosted = attachTranscriptEntryMeta(entry.message, {
-            entryId: entry.entryId, parentId: entry.parentId, timestamp: entry.createdAt ?? null,
-          });
+        if (matcher.isEmpty) continue;
+        const hosted = messageFromVisibleEntry(entry);
+        // Earliest proven row across all keys, so a legacy-keyed row keeps its order.
+        let row: ContentMatchCandidate | null = await matcher.claimAny(
+          contentMatchKeysForEntry(entry),
+          (candidate) => this.deps.matchesPersistedAnchor(candidate.messageId, hosted),
+        );
+        if (!row && this.deps.matchHostDeliveredAssistantId) {
           const messageId = await this.deps.matchHostDeliveredAssistantId(request.conversationId, hosted);
           if (messageId !== null) row = matcher.claimMessageId(messageId);
         }

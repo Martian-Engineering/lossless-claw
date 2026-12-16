@@ -229,16 +229,16 @@ export function contentMatchKey(input: {
  * In-order content matcher for rewritten suffixes. Candidate rows are stored
  * rows after the anchor whose ids left the projection (or were never
  * stamped). Each claim takes the earliest unclaimed row with the same
- * `contentMatchKey` that follows the previous claim, so a copy-on-write
- * re-append maps back onto the original rows in order. Rows without a key
- * are never offered.
+ * `contentMatchKey` and proven payload equivalence that follows the previous
+ * claim. The key only narrows candidates: model-authored tool ids can recur
+ * with different arguments. Rows without a key are never offered.
  */
 export class SuffixContentMatcher {
   private readonly byId = new Map<number, ContentMatchCandidate>();
   private readonly byKey = new Map<string, ContentMatchCandidate[]>();
   private readonly pointers = new Map<string, number>();
   private lastClaimedSeq = Number.NEGATIVE_INFINITY;
-  /** Claims made while more than one in-order candidate shared the key. */
+  /** Claims made while more than one in-order candidate shared the entry's keys. */
   multiCandidateClaims = 0;
 
   constructor(rows: readonly ContentMatchCandidate[]) {
@@ -268,26 +268,74 @@ export class SuffixContentMatcher {
     return row;
   }
 
-  /** Claim the next in-order row for a `contentMatchKey`, or null when none remains. */
-  claim(key: string): ContentMatchCandidate | null {
-    const group = this.byKey.get(key);
-    if (!group) {
-      return null;
+  /** Verify candidates before claiming: a rejected payload must not consume order. */
+  async claim(
+    key: string,
+    matches: (row: ContentMatchCandidate) => Promise<boolean>,
+  ): Promise<ContentMatchCandidate | null> {
+    return this.claimAny([key], matches);
+  }
+
+  /**
+   * Claim the earliest proven candidate across every key of one entry. An
+   * entry can carry several keys (for example, rows stored before and after
+   * a keying change); preferring one key would let a later row win over an
+   * earlier one and strand the earlier row behind the order fence.
+   */
+  async claimAny(
+    keys: readonly string[],
+    matches: (row: ContentMatchCandidate) => Promise<boolean>,
+  ): Promise<ContentMatchCandidate | null> {
+    // Lazily merge the seq-ordered groups; each cursor only moves forward.
+    const cursors: { key: string; group: ContentMatchCandidate[]; index: number }[] = [];
+    let remaining = 0;
+    for (const key of new Set(keys)) {
+      const group = this.byKey.get(key);
+      if (!group) continue;
+      const index = this.advancePastFence(key, group);
+      remaining += group.length - index;
+      cursors.push({ key, group, index });
     }
-    let pointer = this.pointers.get(key) ?? 0;
-    while (pointer < group.length && group[pointer]!.seq <= this.lastClaimedSeq) {
-      pointer += 1;
+    const tried = new Set<number>();
+    for (;;) {
+      let next: (typeof cursors)[number] | undefined;
+      for (const cursor of cursors) {
+        if (cursor.index >= cursor.group.length) continue;
+        if (!next || cursor.group[cursor.index]!.seq < next.group[next.index]!.seq) next = cursor;
+      }
+      if (!next) return null;
+      const row = next.group[next.index]!;
+      if (tried.has(row.messageId)) {
+        next.index += 1;
+        continue;
+      }
+      tried.add(row.messageId);
+      if (!(await matches(row))) {
+        next.index += 1;
+        continue;
+      }
+      if (remaining > 1) {
+        this.multiCandidateClaims += 1;
+      }
+      this.pointers.set(next.key, next.index + 1);
+      this.lastClaimedSeq = row.seq;
+      // Persist every key's skip over rows now behind the order fence, so a
+      // losing key is not rescanned on later claims. Rejected rows after the
+      // fence stay eligible.
+      for (const cursor of cursors) {
+        if (cursor !== next) this.advancePastFence(cursor.key, cursor.group);
+      }
+      return row;
     }
-    if (pointer >= group.length) {
-      this.pointers.set(key, pointer);
-      return null;
+  }
+
+  /** Move a key's pointer past rows at or behind the order fence; returns it. */
+  private advancePastFence(key: string, group: readonly ContentMatchCandidate[]): number {
+    let index = this.pointers.get(key) ?? 0;
+    while (index < group.length && group[index]!.seq <= this.lastClaimedSeq) {
+      index += 1;
     }
-    if (group.length - pointer > 1) {
-      this.multiCandidateClaims += 1;
-    }
-    const row = group[pointer]!;
-    this.pointers.set(key, pointer + 1);
-    this.lastClaimedSeq = row.seq;
-    return row;
+    this.pointers.set(key, index);
+    return index;
   }
 }
