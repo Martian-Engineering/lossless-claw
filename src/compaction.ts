@@ -899,6 +899,13 @@ export class CompactionEngine {
     hardTrigger?: boolean;
     /** Optional persisted-context target used when host runtime overhead is known. */
     stopAtTokens?: number;
+    /**
+     * Forced-recovery target that sizes the recovery tail and condensation
+     * pressure without ending leaf passes early. Stored-token targets
+     * undercount tool payloads at the model boundary, so a recovery sweep
+     * must still summarize everything outside its protected tail.
+     */
+    sizingTargetTokens?: number;
     summaryModel?: string;
     /** Optional operation-wide wall-clock deadline shared across rounds. */
     operationDeadlineAt?: number;
@@ -1089,6 +1096,13 @@ export class CompactionEngine {
     hardTrigger?: boolean;
     /** Optional persisted-context target used when host runtime overhead is known. */
     stopAtTokens?: number;
+    /**
+     * Forced-recovery target that sizes the recovery tail and condensation
+     * pressure without ending leaf passes early. Stored-token targets
+     * undercount tool payloads at the model boundary, so a recovery sweep
+     * must still summarize everything outside its protected tail.
+     */
+    sizingTargetTokens?: number;
     summaryModel?: string;
     /**
      * Optional absolute wall-clock deadline (epoch ms) shared by a
@@ -1127,9 +1141,16 @@ export class CompactionEngine {
       input.stopAtTokens > 0
         ? Math.floor(input.stopAtTokens)
         : undefined;
+    const sizingTargetTokens =
+      stopAtTokens ??
+      (typeof input.sizingTargetTokens === "number" &&
+      Number.isFinite(input.sizingTargetTokens) &&
+      input.sizingTargetTokens > 0
+        ? Math.floor(input.sizingTargetTokens)
+        : undefined);
     // Forced recovery bounds the raw tail by tokens so large tool output cannot pin it above target.
     const recoveryTailMaxTokens = input.allowCurrentTurnCompaction
-      ? resolveRecoveryTailMaxTokens(this.resolveFreshTailMaxTokens(), stopAtTokens ?? threshold)
+      ? resolveRecoveryTailMaxTokens(this.resolveFreshTailMaxTokens(), sizingTargetTokens ?? threshold)
       : undefined;
 
     if (
@@ -1310,7 +1331,7 @@ export class CompactionEngine {
     const hasSummaryPrefixPressure = async (): Promise<boolean> =>
       (await this.countSummaryTokensOutsideFreshTail(conversationId, freshTailCountOverride)) > summaryPrefixTargetTokens;
     const hasStopTargetPressure = (): boolean =>
-      stopAtTokens !== undefined && runningTokens > stopAtTokens;
+      sizingTargetTokens !== undefined && runningTokens > sizingTargetTokens;
     const hasCondensationPressure = async (): Promise<boolean> =>
       hasStopTargetPressure() || await hasSummaryPrefixPressure();
 
@@ -1367,7 +1388,7 @@ export class CompactionEngine {
       level = condenseResult.level;
       runningTokens = passTokensAfter;
 
-      if (stopAtTokens !== undefined && passTokensAfter <= stopAtTokens) {
+      if (sizingTargetTokens !== undefined && passTokensAfter <= sizingTargetTokens) {
         previousTokens = passTokensAfter;
         return "progress";
       }
@@ -1542,8 +1563,11 @@ export class CompactionEngine {
           ...(input.allowCurrentTurnCompaction ? { allowCurrentTurnCompaction: true } : {}),
           conversationId,
           tokenBudget,
-          // Sweeps must size recovery protection and condensation against the same target.
-          stopAtTokens: targetTokens,
+          // Size recovery protection and condensation against the target, but keep
+          // draining leaf passes to the protected tail: stored-token targets
+          // undercount tool payloads, and stopping early leaves raw output the
+          // model-boundary clamp can only fit by evicting the new summaries.
+          sizingTargetTokens: targetTokens,
           contextThreshold: input.contextThreshold,
           ...(input.freshTailCount !== undefined
             ? { freshTailCount: input.freshTailCount }
