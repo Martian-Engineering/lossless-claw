@@ -81,3 +81,63 @@ describe("tool result envelope id precedence", () => {
     expect(trust?.trust_state).not.toBe("suspect");
   });
 });
+
+// Before text-block ids were read, this shape stored a NULL id column and kept
+// the authored id only in raw part metadata.
+const legacyCall = {
+  role: "assistant",
+  content: [{ type: "toolCall", id: "exec:101", name: "exec", arguments: { command: "ls" } }],
+} as AgentMessage;
+const legacyResult = (id = "exec:101") =>
+  ({
+    role: "toolResult",
+    toolName: "exec",
+    isError: false,
+    content: [{ type: "text", id, text: "exec 101 output" }],
+  }) as AgentMessage;
+
+describe("text-block tool results stored before block ids were read", () => {
+  async function seedLegacy(sessionId: string) {
+    const engine = createEngine();
+    const entry = { entryId: `${sessionId}:result`, parentId: null, timestamp: null };
+    await engine.ingest({ sessionId, message: legacyCall });
+    await engine.ingest({ sessionId, message: attachTranscriptEntryMeta(legacyResult(), entry) });
+    const store = engine.getConversationStore();
+    const conversation = await store.getConversationBySessionId(sessionId);
+    const before = await store.getMessages(conversation!.conversationId);
+    db(engine)
+      .prepare("UPDATE message_parts SET tool_call_id = NULL WHERE message_id = ?")
+      .run(before[1]!.messageId);
+    const storedParts = await store.getMessageParts(before[1]!.messageId);
+    expect(storedParts[0]!.toolCallId).toBeNull();
+    return { engine, store, conversation: conversation!, before, storedParts, entry };
+  }
+
+  it("treats a native replay of the unchanged result as a duplicate", async () => {
+    const { engine, store, conversation, before, storedParts, entry } = await seedLegacy("legacy-replay");
+    const replay = attachTranscriptEntryMeta(legacyResult(), entry);
+
+    await expect(engine.ingest({ sessionId: "legacy-replay", message: replay })).resolves.toEqual({
+      ingested: false,
+    });
+    expect(await store.getMessages(conversation.conversationId)).toEqual(before);
+    expect(await store.getMessageParts(before[1]!.messageId)).toEqual(storedParts);
+    const trust = db(engine)
+      .prepare("SELECT trust_state FROM message_transcript_anchor_trust WHERE message_id = ?")
+      .get(before[1]!.messageId) as { trust_state?: string } | undefined;
+    expect(trust?.trust_state).not.toBe("suspect");
+  });
+
+  it("still preserves a replay whose text-block id changed", async () => {
+    const { engine, store, conversation, before, storedParts, entry } = await seedLegacy("legacy-changed");
+    const changed = attachTranscriptEntryMeta(legacyResult("exec:102"), entry);
+
+    await expect(engine.ingest({ sessionId: "legacy-changed", message: changed })).resolves.toEqual({
+      ingested: true,
+    });
+    const after = await store.getMessages(conversation.conversationId);
+    expect(after).toHaveLength(3);
+    expect(await store.getMessageParts(before[1]!.messageId)).toEqual(storedParts);
+    expect((await store.getMessageParts(after[2]!.messageId))[0]!.toolCallId).toBe("exec:102");
+  });
+});

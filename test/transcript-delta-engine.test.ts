@@ -513,6 +513,57 @@ describe("transcript delta resync", () => {
     expect(rows(db).map((row) => row.entryId)).toEqual([anchor, rewrittenId, newestId]);
     expect(cursorRow(db)).toMatchObject({ frontierSeq: 4 });
   });
+  it("restamps a rewritten text-block tool result stored before block ids were read", async () => {
+    const { host, engine, db } = setup();
+    host.append(user("run it"));
+    const callId = host.append(toolCallOnly("exec:101"));
+    const resultId = host.append({
+      role: "toolResult",
+      toolName: "exec",
+      isError: false,
+      content: [{ type: "text", id: "exec:101", text: "exec 101 output" }],
+    } as unknown as AgentMessage);
+    await bootstrap(engine);
+    // The id column was NULL for this shape before text-block ids were read.
+    db.prepare(
+      "UPDATE message_parts SET tool_call_id = NULL WHERE message_id IN (SELECT message_id FROM messages WHERE role = 'tool')",
+    ).run();
+
+    const mapping = host.rewriteSuffixFrom(callId, { declareSupersedes: false });
+    await expect(bootstrap(engine)).resolves.toMatchObject({ importedMessages: 0 });
+    expect(rows(db).map((row) => [row.role, row.entryId])).toEqual([
+      ["user", expect.any(String)],
+      ["assistant", mapping.get(callId)],
+      ["tool", mapping.get(resultId)],
+    ]);
+  });
+
+  it("imports a rewritten text-block tool result whose block id changed", async () => {
+    const { host, engine, db } = setup();
+    host.append(user("run it"));
+    host.append(toolCallOnly("exec:101"));
+    const result = (id: string) =>
+      ({
+        role: "toolResult",
+        toolName: "exec",
+        isError: false,
+        content: [{ type: "text", id, text: "exec 101 output" }],
+      }) as unknown as AgentMessage;
+    const resultId = host.append(result("exec:101"));
+    await bootstrap(engine);
+    db.prepare(
+      "UPDATE message_parts SET tool_call_id = NULL WHERE message_id IN (SELECT message_id FROM messages WHERE role = 'tool')",
+    ).run();
+
+    const mapping = host.rewriteSuffixFrom(resultId, {
+      declareSupersedes: false,
+      replace: () => result("exec:102"),
+    });
+    await expect(bootstrap(engine)).resolves.toMatchObject({ importedMessages: 1 });
+    const stored = rows(db);
+    expect(stored.map((row) => row.role)).toEqual(["user", "assistant", "tool", "tool"]);
+    expect(stored[3]!.entryId).toBe(mapping.get(resultId));
+  });
 });
 
 describe("transcript delta reset window", () => {
