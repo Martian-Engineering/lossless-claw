@@ -1,5 +1,27 @@
 # @martian-engineering/lossless-claw
 
+## 1.3.1
+
+### Patch Changes
+
+- [#1347](https://github.com/Martian-Engineering/lossless-claw/pull/1347) [`d550249`](https://github.com/Martian-Engineering/lossless-claw/commit/d55024933469349c032bcbb93035d264e0296e31) Thanks [@pipthefox](https://github.com/pipthefox)! - Declare `lcm.db` and `lcm-files` as durable plugin backup resources. On OpenClaw 2026.10.10 and later, `openclaw backup create` now captures `lcm.db` with a verified online SQLite snapshot instead of copying the live database and its WAL/SHM sidecars, so archives no longer depend on catching the database between writes. Older supported hosts (2026.9.2 to 2026.10.9) accept the declaration and keep the previous byte-copy behavior. A custom `databasePath` (`LCM_DATABASE_PATH`) or `largeFilesDir` (`LCM_LARGE_FILES_DIR`) outside the state directory is not covered.
+
+- [#1365](https://github.com/Martian-Engineering/lossless-claw/pull/1365) [`47d9caf`](https://github.com/Martian-Engineering/lossless-claw/commit/47d9caf41f6802a84d59e3fd5a80f351c6f7c0a5) Thanks [@rabsef-bicrym](https://github.com/rabsef-bicrym)! - Pass the forced compaction target into each sweep so recent-message protection and summary condensation can reach a target smaller than the normal context budget. Original messages remain preserved.
+
+- [#1383](https://github.com/Martian-Engineering/lossless-claw/pull/1383) [`e4e89e4`](https://github.com/Martian-Engineering/lossless-claw/commit/e4e89e423f29855e717337b07d1fe3f45aa53ebb) Thanks [@jalehman](https://github.com/jalehman)! - Fix durable turn commits that failed with `Maximum call stack size exceeded` on every retry when a message held deeply nested JSON, such as a tool result nested a few thousand levels deep. The idempotency receipt hash is now computed without recursion and produces the same hash as before, so existing receipts still match on replay. Cyclic plain-data payloads now fail with a clear error instead of a stack overflow.
+
+- [#1363](https://github.com/Martian-Engineering/lossless-claw/pull/1363) [`703cc2b`](https://github.com/Martian-Engineering/lossless-claw/commit/703cc2be166c5f79c81fffa066ad322e2d04308d) Thanks [@pcbeingused33](https://github.com/pcbeingused33)! - Forward the host's `stopReason` from `runtime.llm.complete` so truncated summaries (`length`) trigger the existing conservative retry and provider errors (`error`) are classified as failures.
+
+- [#1380](https://github.com/Martian-Engineering/lossless-claw/pull/1380) [`d508856`](https://github.com/Martian-Engineering/lossless-claw/commit/d508856cd174e1ebd11395ee23dc56b8ea80d0fe) Thanks [@Kaspnov](https://github.com/Kaspnov)! - Keep interrupted summary work eligible for the next maintenance pass when a foreground turn preempts the host completion. Preserve existing provider retry limits.
+
+- [#1382](https://github.com/Martian-Engineering/lossless-claw/pull/1382) [`7d8abae`](https://github.com/Martian-Engineering/lossless-claw/commit/7d8abaec9f8508d0e3519b52abcdcb31f023a962) Thanks [@jalehman](https://github.com/jalehman)! - Let forced overflow recovery run when the newest current-turn entry is the empty provider error from the failed request. Ingestion never stores that entry, so recovery previously refused with `overflow transcript has incomplete current-turn coverage` (`visible = anchored + 1`) until the next user turn. Recovery now exempts only entries that ingestion declines by payload alone. Every other current-turn entry must still be stored under its own transcript id, and stored rows must follow visible order.
+
+- [#1382](https://github.com/Martian-Engineering/lossless-claw/pull/1382) [`7d8abae`](https://github.com/Martian-Engineering/lossless-claw/commit/7d8abaec9f8508d0e3519b52abcdcb31f023a962) Thanks [@jalehman](https://github.com/jalehman)! - Keep forced recovery sweeps summarizing down to the protected recent tail instead of stopping as soon as stored tokens reach the target, so the retried request keeps the new summaries instead of trimming them to fit tool output.
+
+- [#1262](https://github.com/Martian-Engineering/lossless-claw/pull/1262) [`c67cc08`](https://github.com/Martian-Engineering/lossless-claw/commit/c67cc08daf961535a9aa54d5bfa754377ac0e880) Thanks [@vincentkoc](https://github.com/vincentkoc)! - Verify structured payload identity before adopting a rewritten transcript suffix. Reused tool-call ids with different arguments, structure, tool names, or error flags no longer restamp an unrelated historical row and hide the new payload, including string tool results whose provenance is stored in part metadata. Require unchanged tool provenance before accepting host-redacted or externalized replay bodies. Preserve retained history and ordered adoption of equivalent messages.
+
+- [#1320](https://github.com/Martian-Engineering/lossless-claw/pull/1320) [`b23e3f6`](https://github.com/Martian-Engineering/lossless-claw/commit/b23e3f675eb5569f1af606fc92defa60f50ad306) Thanks [@vyctorbrzezowski](https://github.com/vyctorbrzezowski)! - Prepare message identities once when reconciling live inputs with assembled history, avoiding repeated parsing and token estimation that can block the Gateway event loop when multiple subagent completion events are present. Coverage, message ordering, and stored data are unchanged.
+
 ## 1.3.0
 
 <!-- release-rollback-version: 1.2.0 -->
