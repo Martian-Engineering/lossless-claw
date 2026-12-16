@@ -273,23 +273,43 @@ export class SuffixContentMatcher {
     key: string,
     matches: (row: ContentMatchCandidate) => Promise<boolean>,
   ): Promise<ContentMatchCandidate | null> {
-    const group = this.byKey.get(key);
-    if (!group) {
-      return null;
+    return this.claimAny([key], matches);
+  }
+
+  /**
+   * Claim the earliest proven candidate across every key of one entry. An
+   * entry can carry several keys (for example, rows stored before and after
+   * a keying change); preferring one key would let a later row win over an
+   * earlier one and strand the earlier row behind the order fence.
+   */
+  async claimAny(
+    keys: readonly string[],
+    matches: (row: ContentMatchCandidate) => Promise<boolean>,
+  ): Promise<ContentMatchCandidate | null> {
+    const candidates = new Map<number, ContentMatchCandidate>();
+    for (const key of new Set(keys)) {
+      const group = this.byKey.get(key);
+      if (!group) continue;
+      let pointer = this.pointers.get(key) ?? 0;
+      while (pointer < group.length && group[pointer]!.seq <= this.lastClaimedSeq) {
+        pointer += 1;
+      }
+      for (let index = pointer; index < group.length; index += 1) {
+        candidates.set(group[index]!.messageId, group[index]!);
+      }
     }
-    let pointer = this.pointers.get(key) ?? 0;
-    while (pointer < group.length && group[pointer]!.seq <= this.lastClaimedSeq) {
-      pointer += 1;
-    }
-    for (let index = pointer; index < group.length; index += 1) {
-      const row = group[index]!;
+    const ordered = [...candidates.values()].sort((left, right) => left.seq - right.seq);
+    for (const row of ordered) {
       if (!(await matches(row))) {
         continue;
       }
-      if (group.length - pointer > 1) {
+      if (ordered.length > 1) {
         this.multiCandidateClaims += 1;
       }
-      this.pointers.set(key, index + 1);
+      for (const key of keys) {
+        const index = this.byKey.get(key)?.indexOf(row) ?? -1;
+        if (index >= 0) this.pointers.set(key, index + 1);
+      }
       this.lastClaimedSeq = row.seq;
       return row;
     }

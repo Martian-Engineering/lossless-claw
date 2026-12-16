@@ -580,13 +580,11 @@ export class TranscriptDeltaSync {
         }
         if (matcher.isEmpty) continue;
         const hosted = messageFromVisibleEntry(entry);
-        let row: ContentMatchCandidate | null = null;
-        for (const key of contentMatchKeysForEntry(entry)) {
-          row = await matcher.claim(key, (candidate) =>
-            this.deps.matchesPersistedAnchor(candidate.messageId, hosted),
-          );
-          if (row) break;
-        }
+        // Earliest proven row across all keys, so a legacy-keyed row keeps its order.
+        let row: ContentMatchCandidate | null = await matcher.claimAny(
+          contentMatchKeysForEntry(entry),
+          (candidate) => this.deps.matchesPersistedAnchor(candidate.messageId, hosted),
+        );
         if (!row && this.deps.matchHostDeliveredAssistantId) {
           const messageId = await this.deps.matchHostDeliveredAssistantId(request.conversationId, hosted);
           if (messageId !== null) row = matcher.claimMessageId(messageId);

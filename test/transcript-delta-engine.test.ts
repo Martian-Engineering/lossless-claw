@@ -538,6 +538,40 @@ describe("transcript delta resync", () => {
     ]);
   });
 
+  it("restamps equal text-block tool results stored before and after the upgrade in order", async () => {
+    const { host, engine, db } = setup();
+    const result = {
+      role: "toolResult",
+      toolName: "exec",
+      isError: false,
+      content: [{ type: "text", id: "exec:101", text: "exec 101 output" }],
+    } as unknown as AgentMessage;
+    host.append(user("run it"));
+    host.append(toolCallOnly("exec:101"));
+    const firstId = host.append(result);
+    await bootstrap(engine);
+    // The first result was stored before text-block ids were read.
+    db.prepare(
+      "UPDATE message_parts SET tool_call_id = NULL WHERE message_id IN (SELECT message_id FROM messages WHERE role = 'tool')",
+    ).run();
+    // An identical result arrives after the upgrade and keeps its id column.
+    const secondId = host.append(result);
+    await expect(bootstrap(engine)).resolves.toMatchObject({ importedMessages: 1 });
+    const before = rows(db);
+    expect(before).toHaveLength(4);
+
+    const mapping = host.rewriteSuffixFrom(firstId, { declareSupersedes: false });
+    await expect(bootstrap(engine)).resolves.toMatchObject({ importedMessages: 0 });
+    const after = rows(db);
+    expect(after).toHaveLength(4);
+    expect(after.map((row) => row.entryId)).toEqual([
+      before[0]!.entryId,
+      before[1]!.entryId,
+      mapping.get(firstId),
+      mapping.get(secondId),
+    ]);
+  });
+
   it("imports a rewritten text-block tool result whose block id changed", async () => {
     const { host, engine, db } = setup();
     host.append(user("run it"));

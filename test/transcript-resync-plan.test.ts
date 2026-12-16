@@ -197,6 +197,22 @@ describe("SuffixContentMatcher", () => {
     expect((await matcher.claim("x", samePayload))?.messageId).toBe(1);
   });
 
+  it("claims the earliest proven row across an entry's keys, not the first key's row", async () => {
+    // Row 1 is keyed the legacy way, row 2 the modern way; both prove the same payload.
+    const matcher = new SuffixContentMatcher([row(1, 10, null, "legacy"), row(2, 20, null, "modern")]);
+    expect((await matcher.claimAny(["modern", "legacy"], samePayload))?.messageId).toBe(1);
+    expect(matcher.multiCandidateClaims).toBe(1);
+    expect((await matcher.claimAny(["modern", "legacy"], samePayload))?.messageId).toBe(2);
+    expect(await matcher.claimAny(["modern", "legacy"], samePayload)).toBeNull();
+  });
+
+  it("skips a rejected earlier row in another key without consuming it", async () => {
+    const matcher = new SuffixContentMatcher([row(1, 10, null, "legacy"), row(2, 20, null, "modern")]);
+    const onlyTwo = async (candidate: { messageId: number }) => candidate.messageId === 2;
+    expect((await matcher.claimAny(["modern", "legacy"], onlyTwo))?.messageId).toBe(2);
+    expect(await matcher.claimAny(["legacy"], samePayload)).toBeNull();
+  });
+
   it("never offers rows with neither text nor tool-call ids", () => {
     const matcher = new SuffixContentMatcher([row(1, 10, null, "empty", { hasContent: false })]);
     expect(matcher.isEmpty).toBe(true);
