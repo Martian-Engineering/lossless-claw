@@ -957,7 +957,8 @@ export function isOpenClawRuntimeContextLeak(stored: Pick<StoredMessage, "role" 
  * Storage policy decided by the payload alone, independent of stored rows:
  * true for an assistant message that failed or was aborted without content
  * (the provider error a host appends when a request fails, for example on
- * context overflow) and for a leaked OpenClaw runtime-context block.
+ * context overflow), for a leaked OpenClaw runtime-context block and for an
+ * OpenClaw model-fallback notice (a delivery-mirror message).
  * Ingestion never creates a row for such a message, so its transcript entry
  * can never be anchored.
  */
