@@ -10,22 +10,27 @@ function usage(): string {
   return [
     "Usage: lossless-claw-migrate-sessions [options]",
     "",
-    "Backfill OpenClaw JSONL session files into lcm.db. Dry-run by default.",
+    "Backfill OpenClaw, Codex or Hermes history into lcm.db. Dry-run by default.",
     "",
     "Options:",
-    "  --source-format <format> Source format: openclaw (default) or codex",
+    "  --source-format <format> Source format: openclaw (default), codex or hermes",
     "  --db <path>             Database path (default: ${OPENCLAW_STATE_DIR:-~/.openclaw}/lcm.db)",
     "  --state-dir <path>      OpenClaw state dir (default: ${OPENCLAW_STATE_DIR:-~/.openclaw})",
     "  --sessions-dir <path>   Directory containing *.jsonl sessions; repeatable",
-    "  --file <path>           Import one JSONL file; repeatable",
-    "  --session-id <id>       Explicit OpenClaw destination session id (Codex only)",
-    "  --session-key <key>     Explicit OpenClaw destination session key (Codex only)",
+    "  --file <path>           Source JSONL or Hermes SQLite database",
+    "  --hermes-session-id <id> Select exactly one Hermes source session",
+    "  --session-id <id>       Explicit destination session id (Codex/Hermes)",
+    "  --session-key <key>     Explicit destination session key (Codex/Hermes)",
     "  --apply                 Write changes after creating a database backup",
     "  --limit <n>             Limit scanned files",
     "  --since <iso-date>      Include files modified at/after the date",
     "  --json                  Print machine-readable JSON",
     "  --verbose               Print per-file warnings",
     "  -h, --help              Show this help",
+    "",
+    "Examples:",
+    "  lossless-claw-migrate-sessions --source-format hermes --file /path/to/state.db --hermes-session-id <source-id> --db /path/to/lcm.db --session-id <destination-id> --session-key agent:main:imported --json",
+    "  # Review the dry-run, then repeat with --apply to write changes.",
   ].join("\n");
 }
 
@@ -47,8 +52,8 @@ function parseArgs(argv: string[]): CliOptions {
     switch (arg) {
       case "--source-format": {
         const value = requireValue(argv, idx, arg);
-        if (value !== "openclaw" && value !== "codex") {
-          throw new Error("--source-format must be openclaw or codex.");
+        if (value !== "openclaw" && value !== "codex" && value !== "hermes") {
+          throw new Error("--source-format must be openclaw, codex or hermes.");
         }
         options.sourceFormat = value;
         idx += 1;
@@ -72,6 +77,10 @@ function parseArgs(argv: string[]): CliOptions {
         break;
       case "--session-id":
         options.sessionId = requireValue(argv, idx, arg);
+        idx += 1;
+        break;
+      case "--hermes-session-id":
+        options.hermesSessionId = requireValue(argv, idx, arg);
         idx += 1;
         break;
       case "--session-key":
@@ -114,12 +123,13 @@ function parseArgs(argv: string[]): CliOptions {
   if (options.files?.length === 0) {
     delete options.files;
   }
-  if (options.sourceFormat === "codex") {
+  if (!options.help && (options.sourceFormat === "codex" || options.sourceFormat === "hermes")) {
+    const label = options.sourceFormat === "hermes" ? "Hermes" : "Codex";
     if ((options.files?.length ?? 0) !== 1 || (options.sessionDirs?.length ?? 0) > 0) {
-      throw new Error("Codex import requires exactly one --file and does not accept --sessions-dir.");
+      throw new Error(label + " import requires exactly one --file and does not accept --sessions-dir.");
     }
     if (!options.sessionId?.trim() || !options.sessionKey?.trim()) {
-      throw new Error("Codex import requires --session-id and --session-key.");
+      throw new Error(label + " import requires --session-id and --session-key.");
     }
   }
   return options;
@@ -151,6 +161,7 @@ function formatHumanSummary(result: Awaited<ReturnType<typeof runSessionMigratio
   for (const file of notableFiles) {
     const reason = file.reason ? ` (${file.reason})` : "";
     lines.push(`- ${file.status}${reason}: ${file.file}`);
+    if (file.externalizedValues !== undefined) lines.push(`  values: ${file.externalizedValues} externalized, ${file.truncatedValues ?? 0} truncated`);
     for (const warning of file.warnings) {
       lines.push(`  warning: ${warning}`);
     }

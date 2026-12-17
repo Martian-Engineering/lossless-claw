@@ -9,6 +9,7 @@ import {
   extractRawIdsFromPartMetadata,
 } from "./replay-metadata.js";
 import { buildMessageIdentityHash } from "./store/message-identity.js";
+import { RUNTIME_PART_METADATA, RUNTIME_PART_VISIBLE } from "./store/runtime-part-sql.js";
 import type { SummaryStore } from "./store/summary-store.js";
 import { asRecord, safeString } from "./value-utils.js";
 
@@ -38,15 +39,18 @@ export async function filterPersistedRawIdReplayBatch(params: {
     OR json_extract(mp.metadata, '$.toolUseId') = ?
     OR json_extract(mp.metadata, '$.tool_use_id') = ?
   )`;
+  const matchesVisiblePart = (condition = idMatchPredicate) => `CASE
+    WHEN ${RUNTIME_PART_VISIBLE} THEN CASE
+      WHEN json_valid(mp.metadata) THEN ${condition}
+    END
+  END`;
   const rawCoverageStmt = params.db.prepare(
     `SELECT m.message_id AS messageId
      FROM message_parts mp
      JOIN messages m ON m.message_id = mp.message_id
      WHERE m.conversation_id = ?
        AND m.role = ?
-       AND mp.metadata IS NOT NULL
-       AND json_valid(mp.metadata)
-       AND ${idMatchPredicate}`,
+       AND ${matchesVisiblePart()}`,
   );
   const identityCoverageStmt = params.db.prepare(
     `SELECT m.message_id AS messageId
@@ -55,29 +59,24 @@ export async function filterPersistedRawIdReplayBatch(params: {
      WHERE m.conversation_id = ?
        AND m.role = ?
        AND m.identity_hash = ?
-       AND mp.metadata IS NOT NULL
-       AND json_valid(mp.metadata)
-       AND ${idMatchPredicate}`,
+       AND ${matchesVisiblePart()}`,
   );
   const externalizedCoverageStmt = params.db.prepare(
     `SELECT
        m.message_id AS messageId,
        json_extract(mp.metadata, '$.externalizedFileId') AS fileId,
        json_extract(mp.metadata, '$.originalByteSize') AS originalByteSize,
-       mp.metadata AS metadata
+       ${RUNTIME_PART_METADATA} AS metadata
      FROM message_parts mp
      JOIN messages m ON m.message_id = mp.message_id
      WHERE m.conversation_id = ?
        AND m.role = ?
-       AND mp.metadata IS NOT NULL
-       AND json_valid(mp.metadata)
-       AND json_extract(mp.metadata, '$.externalizationReason') = 'large_tool_result'
-       AND ${idMatchPredicate}`,
+       AND ${matchesVisiblePart(`json_extract(mp.metadata, '$.externalizationReason') = 'large_tool_result' AND ${idMatchPredicate}`)}`,
   );
   const rawBlockSignatureStmt = params.db.prepare(
-    `SELECT metadata
-     FROM message_parts
-     WHERE message_id = ?
+    `SELECT ${RUNTIME_PART_METADATA} AS metadata
+     FROM message_parts AS mp
+     WHERE message_id = ? AND ${RUNTIME_PART_VISIBLE}
      ORDER BY ordinal ASC`,
   );
 
