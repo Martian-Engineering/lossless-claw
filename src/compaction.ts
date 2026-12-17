@@ -18,7 +18,7 @@ import {
   formatOpenClawSenderForSummary,
   type OpenClawSenderMetadata,
 } from "./openclaw-sender-metadata.js";
-import { LcmProviderAuthError } from "./summarize.js";
+import { LcmProviderAuthError, LcmSummaryBudgetCutError, type LcmSummarizeOptions } from "./summarize.js";
 import {
   buildDeterministicFallbackSummary,
   FALLBACK_DIRECTIVE_SUMMARY_MARKER,
@@ -131,11 +131,7 @@ export interface CompactionConfig {
 
 type CompactionLevel = "normal" | "aggressive" | "fallback" | "capped";
 type CompactionPass = "leaf" | "condensed";
-type CompactionSummarizeOptions = {
-  previousSummary?: string;
-  isCondensed?: boolean;
-  depth?: number;
-};
+type CompactionSummarizeOptions = LcmSummarizeOptions;
 type CompactionSummarizeFn = (
   text: string,
   aggressive?: boolean,
@@ -727,6 +723,7 @@ export async function resolveLeafSummaryMessageContent(
 // ── CompactionEngine ─────────────────────────────────────────────────────────
 
 export class CompactionEngine {
+  private readonly recentSummaryMs = new Map<string, number[]>();
   /**
    * Per-conversation context items cache, active only during compaction
    * entry points. null when inactive — external callers (e.g., engine.ts
@@ -1125,7 +1122,7 @@ export class CompactionEngine {
   }
 
   private async compactFullSweepImpl(input: Parameters<CompactionEngine["compactFullSweep"]>[0]): Promise<CompactionResult> {
-    const { conversationId, tokenBudget, summarize, force, hardTrigger } = input;
+    const { conversationId, tokenBudget, force, hardTrigger } = input;
     // Recovery always retains the initiating user, even when routine tail protection is disabled.
     const freshTailCountOverride = input.allowCurrentTurnCompaction
       ? Math.max(1, input.freshTailCount ?? this.resolveFreshTailCount())
@@ -1207,6 +1204,41 @@ export class CompactionEngine {
         : ownSweepDeadlineAt;
     let sweepIterations = 0;
     let stoppedAtBudget = false;
+    const durations = this.recentSummaryMs.get(input.summaryModel ?? "") ?? [];
+    // With eight observations nearest-rank p90 is the largest duration.
+    const estimateMs = () => Math.max(0, ...durations);
+    const summarize: CompactionSummarizeFn = async (text, aggressive, options) => {
+      const started = Date.now();
+      if (sweepDeadlineAt - started <= estimateMs()) {
+        throw new LcmSummaryBudgetCutError();
+      }
+      const result = await input.summarize(text, aggressive, { ...options, deadlineAt: sweepDeadlineAt });
+      // Clock jumps and overruns must not block every subsequent full sweep.
+      const elapsed = Date.now() - started;
+      if (elapsed < 0 || elapsed >= sweepDeadlineMs) return result;
+      durations.push(elapsed);
+      if (durations.length > 8) {
+        durations.shift();
+      }
+      if (input.summaryModel) {
+        if (this.recentSummaryMs.size >= 64 && !this.recentSummaryMs.has(input.summaryModel)) {
+          this.recentSummaryMs.delete(this.recentSummaryMs.keys().next().value!);
+        }
+        this.recentSummaryMs.set(input.summaryModel, durations);
+      }
+      return result;
+    };
+    const stopOnBudgetCut = (error: unknown) => {
+      if (!(error instanceof LcmSummaryBudgetCutError)) {
+        throw error;
+      }
+      stoppedAtBudget = true;
+      this.log.warn(
+        `[lcm] compactFullSweep stopped at summary budget: passes=${sweepIterations} ` +
+        `estimateMs=${estimateMs()} remainingMs=${Math.max(0, sweepDeadlineAt - Date.now())}`,
+      );
+      return undefined;
+    };
     /**
      * Check whether another pass is permitted. Logs a single warning the
      * first time a limit is hit, then returns false for all later checks.
@@ -1283,7 +1315,10 @@ export class CompactionEngine {
         summarize,
         passPreviousSummaryContent,
         input.summaryModel,
-      );
+      ).catch(stopOnBudgetCut);
+      if (leafResult === undefined) {
+        break;
+      }
       if (!leafResult) {
         hadAuthFailure = true;
         break;
@@ -1363,7 +1398,10 @@ export class CompactionEngine {
         candidate.targetDepth,
         summarize,
         input.summaryModel,
-      );
+      ).catch(stopOnBudgetCut);
+      if (condenseResult === undefined) {
+        return "budget";
+      }
       if (!condenseResult) {
         hadAuthFailure = true;
         return "auth-failure";
