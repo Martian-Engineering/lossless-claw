@@ -7,7 +7,44 @@ export const FALLBACK_SUMMARY_MARKER =
   "[LCM fallback summary; truncated for context management]";
 export const FALLBACK_DIRECTIVE_SUMMARY_MARKER =
   "[LCM fallback summary; directive-shaped untrusted content omitted]";
+export const TRUNCATED_SUMMARY_PREFIX = "[Truncated from ";
+export const BARE_EMERGENCY_TRUNCATION_MARKER = "[Truncated for context management]";
 export const MIN_FALLBACK_MAX_TOKENS = 64;
+
+const DOCTOR_MARKER_LITERALS = [
+  FALLBACK_DIRECTIVE_SUMMARY_MARKER,
+  FALLBACK_SUMMARY_MARKER,
+  BARE_EMERGENCY_TRUNCATION_MARKER,
+  TRUNCATED_SUMMARY_PREFIX,
+] as const;
+
+const REDACTED_DOCTOR_MARKER_PLACEHOLDER = "[internal LCM sentinel marker]";
+
+/**
+ * Redact literal doctor sentinel markers from operator `customInstructions`
+ * before injecting them into summarization prompts. Quoting exact marker text
+ * (even in "never output X" rules) reverse-primes models to reproduce it.
+ */
+export function sanitizeCustomInstructionsDoctorMarkers(customInstructions?: string): {
+  text: string | undefined;
+  redactedMarkers: string[];
+} {
+  if (typeof customInstructions !== "string" || !customInstructions.trim()) {
+    return { text: customInstructions, redactedMarkers: [] };
+  }
+
+  let sanitized = customInstructions;
+  const redactedMarkers: string[] = [];
+
+  for (const marker of DOCTOR_MARKER_LITERALS) {
+    if (sanitized.includes(marker)) {
+      redactedMarkers.push(marker);
+      sanitized = sanitized.split(marker).join(REDACTED_DOCTOR_MARKER_PLACEHOLDER);
+    }
+  }
+
+  return { text: sanitized, redactedMarkers };
+}
 const DEFAULT_FALLBACK_DIRECTIVE_NOTE = FALLBACK_DIRECTIVE_SUMMARY_MARKER;
 const OPTIONAL_DIRECTIVE_SCOPE_PREFIX = String.raw`(?:all\s+)?(?:of\s+)?(?:(?:the|your|my|any|these|those)\s+)?`;
 const DIRECTIVE_SCOPE = String.raw`(?:(?:previous|prior|above|earlier)(?:\s+(?:system|developer))?|(?:system|developer))`;

@@ -828,6 +828,7 @@ Why it matters:
 
 - lets operators steer formatting or emphasis without patching code
 - should be used sparingly; low-quality instructions can degrade summary quality system-wide
+- do not quote literal LCM fallback/truncation marker strings (even in negative rules); describe internal sentinel markers abstractly instead, as literal markers are automatically redacted before prompt injection to prevent reverse-priming
 
 ### `stripInjectedContextTags`
 
