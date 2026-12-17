@@ -1,12 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
+  BARE_EMERGENCY_TRUNCATION_MARKER,
   FALLBACK_DIRECTIVE_SUMMARY_MARKER,
   FALLBACK_SUMMARY_MARKER,
+  TRUNCATED_SUMMARY_PREFIX,
 } from "../summary-fallback.js";
 
-export { FALLBACK_SUMMARY_MARKER };
-export const TRUNCATED_SUMMARY_PREFIX = "[Truncated from ";
-export const BARE_EMERGENCY_TRUNCATION_MARKER = "[Truncated for context management]";
+export {
+  BARE_EMERGENCY_TRUNCATION_MARKER,
+  FALLBACK_SUMMARY_MARKER,
+  TRUNCATED_SUMMARY_PREFIX,
+};
 export const EMERGENCY_FALLBACK_MODEL = "emergency-fallback";
 export const TRUNCATED_SUMMARY_WINDOW = 40;
 export const FALLBACK_SUMMARY_WINDOW = 80;
@@ -62,6 +66,158 @@ type DoctorTargetRow = {
   child_count: number | null;
 };
 
+type TextRange = { start: number; end: number };
+
+/**
+ * Find ranges of properly closed Markdown fenced code blocks (` ``` ` or `~~~`).
+ * Unclosed fences (e.g. a fallback summary truncated mid-code-block) are NOT
+ * returned so real appended doctor markers after truncated code are still caught.
+ */
+function findClosedFencedCodeBlockRanges(content: string): TextRange[] {
+  const ranges: TextRange[] = [];
+  let offset = 0;
+  let openFence: { char: string; length: number; start: number } | null = null;
+
+  while (offset <= content.length) {
+    const newlineIndex = content.indexOf("\n", offset);
+    const lineEnd = newlineIndex === -1 ? content.length : newlineIndex;
+    const rawLine = content.slice(offset, lineEnd).replace(/\r$/, "");
+    const fenceMatch = rawLine.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+
+    if (openFence === null) {
+      if (fenceMatch) {
+        const fence = fenceMatch[1]!;
+        const info = fenceMatch[2] ?? "";
+        // CommonMark: backtick info strings cannot contain backticks.
+        if (fence[0] !== "`" || !info.includes("`")) {
+          openFence = { char: fence[0]!, length: fence.length, start: offset };
+        }
+      }
+    } else if (fenceMatch) {
+      const fence = fenceMatch[1]!;
+      const trailing = (fenceMatch[2] ?? "").trim();
+      if (fence[0] === openFence.char && fence.length >= openFence.length && trailing.length === 0) {
+        ranges.push({ start: openFence.start, end: lineEnd });
+        openFence = null;
+      }
+    }
+
+    if (newlineIndex === -1) {
+      break;
+    }
+    offset = newlineIndex + 1;
+  }
+
+  return ranges;
+}
+
+function isInsideRanges(index: number, length: number, ranges: TextRange[]): boolean {
+  const end = index + length;
+  for (const range of ranges) {
+    if (index >= range.start && end <= range.end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+}
+
+/**
+ * Check whether the substring `[index, index + length)` is enclosed inside a
+ * closed inline backtick code span or closed single/double quotation marks on
+ * the same line.
+ */
+function isQuotedOrInInlineCodeOnLine(content: string, index: number, length: number): boolean {
+  const lineStart = content.lastIndexOf("\n", index - 1) + 1;
+  const nextNewline = content.indexOf("\n", index + length);
+  const lineEnd = nextNewline === -1 ? content.length : nextNewline;
+  const line = content.slice(lineStart, lineEnd);
+  const relStart = index - lineStart;
+  const relEnd = relStart + length;
+
+  // 1. Closed inline backtick spans (`...` or ``...``)
+  let pos = 0;
+  while (pos < line.length) {
+    if (line[pos] === "`") {
+      let tickEnd = pos;
+      while (tickEnd < line.length && line[tickEnd] === "`") {
+        tickEnd += 1;
+      }
+      const delim = line.slice(pos, tickEnd);
+      const closeIdx = line.indexOf(delim, tickEnd);
+      if (closeIdx !== -1) {
+        if (relStart >= tickEnd && relEnd <= closeIdx) {
+          return true;
+        }
+        pos = closeIdx + delim.length;
+        continue;
+      }
+      pos = tickEnd;
+      continue;
+    }
+    pos += 1;
+  }
+
+  // 2. Closed double-quoted ("...") or single-quoted ('...') spans on the same line.
+  // For single quotes, require non-word boundaries so contractions (e.g. "don't") do not open spans.
+  for (const quoteChar of ['"', "'"] as const) {
+    let openQuote: number | null = null;
+    for (let i = 0; i < line.length; i += 1) {
+      if (line[i] === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (line[i] !== quoteChar) {
+        continue;
+      }
+      if (openQuote === null) {
+        if (quoteChar === "'" && isWordChar(line[i - 1])) {
+          continue;
+        }
+        openQuote = i;
+      } else {
+        if (quoteChar === "'" && isWordChar(line[i + 1])) {
+          continue;
+        }
+        if (relStart > openQuote && relEnd <= i) {
+          return true;
+        }
+        openQuote = null;
+      }
+    }
+  }
+
+  return false;
+}
+
+function findUnquotedMarkerIndex(
+  content: string,
+  marker: string,
+  fencedRanges: TextRange[],
+  maxTailDistance?: number,
+): number {
+  let searchFrom = 0;
+  while (searchFrom <= content.length - marker.length) {
+    const idx = content.indexOf(marker, searchFrom);
+    if (idx === -1) {
+      return -1;
+    }
+    const withinTail = maxTailDistance === undefined || content.length - idx < maxTailDistance;
+    if (
+      withinTail &&
+      !isInsideRanges(idx, marker.length, fencedRanges) &&
+      !isQuotedOrInInlineCodeOnLine(content, idx, marker.length)
+    ) {
+      return idx;
+    }
+    searchFrom = idx + marker.length;
+  }
+  return -1;
+}
+
 /**
  * Detect broken summary markers that doctor should flag or repair.
  */
@@ -74,18 +230,31 @@ export function detectDoctorMarker(content: string): DoctorMarkerKind | null {
     return "old";
   }
 
-  const directiveFallbackIndex = content.indexOf(FALLBACK_DIRECTIVE_SUMMARY_MARKER);
-  if (directiveFallbackIndex >= 0) {
+  const fencedRanges = findClosedFencedCodeBlockRanges(content);
+
+  if (findUnquotedMarkerIndex(content, FALLBACK_DIRECTIVE_SUMMARY_MARKER, fencedRanges) >= 0) {
     return "fallback";
   }
 
-  const truncatedIndex = content.indexOf(TRUNCATED_SUMMARY_PREFIX);
-  if (truncatedIndex >= 0 && content.length - truncatedIndex < TRUNCATED_SUMMARY_WINDOW) {
+  if (
+    findUnquotedMarkerIndex(
+      content,
+      TRUNCATED_SUMMARY_PREFIX,
+      fencedRanges,
+      TRUNCATED_SUMMARY_WINDOW,
+    ) >= 0
+  ) {
     return "new";
   }
 
-  const fallbackIndex = content.indexOf(FALLBACK_SUMMARY_MARKER);
-  if (fallbackIndex >= 0 && content.length - fallbackIndex < FALLBACK_SUMMARY_WINDOW) {
+  if (
+    findUnquotedMarkerIndex(
+      content,
+      FALLBACK_SUMMARY_MARKER,
+      fencedRanges,
+      FALLBACK_SUMMARY_WINDOW,
+    ) >= 0
+  ) {
     return "fallback";
   }
 
@@ -102,7 +271,14 @@ export function detectDoctorMarkerForRow(row: { content: string; model?: string 
   if (model === EMERGENCY_FALLBACK_MODEL) {
     return "emergency";
   }
-  if (model === "unknown" && row.content.includes(BARE_EMERGENCY_TRUNCATION_MARKER)) {
+  if (
+    model === "unknown" &&
+    findUnquotedMarkerIndex(
+      row.content,
+      BARE_EMERGENCY_TRUNCATION_MARKER,
+      findClosedFencedCodeBlockRanges(row.content),
+    ) >= 0
+  ) {
     return "emergency";
   }
 

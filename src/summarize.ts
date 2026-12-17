@@ -8,6 +8,7 @@ import { estimateTokens } from "./estimate-tokens.js";
 import {
   buildDeterministicFallbackSummary,
   MIN_FALLBACK_MAX_TOKENS,
+  sanitizeCustomInstructionsDoctorMarkers,
 } from "./summary-fallback.js";
 export { FALLBACK_SUMMARY_MARKER } from "./summary-fallback.js";
 
@@ -1554,6 +1555,16 @@ export async function createLcmSummarizeFromLegacyParams(params: {
       ? params.deps.config.summaryTimeoutMs
       : DEFAULT_SUMMARIZER_TIMEOUT_MS;
 
+  const sanitizedCustomInstructions = sanitizeCustomInstructionsDoctorMarkers(
+    params.customInstructions,
+  );
+  if (sanitizedCustomInstructions.redactedMarkers.length > 0) {
+    params.deps.log.warn(
+      `[lcm] customInstructions quotes literal doctor marker(s) (${sanitizedCustomInstructions.redactedMarkers.join(", ")}); redacting them before prompt injection to prevent reverse-priming. Describe internal LCM sentinel markers abstractly instead.`,
+    );
+  }
+  const effectiveCustomInstructions = sanitizedCustomInstructions.text;
+
   const fn: LcmSummarizeFn = async (
     text: string,
     aggressive?: boolean,
@@ -1601,14 +1612,14 @@ export async function createLcmSummarizeFromLegacyParams(params: {
               ? Math.max(1, Math.floor(options.depth))
               : 1,
           previousSummary: options?.previousSummary,
-          customInstructions: params.customInstructions,
+          customInstructions: effectiveCustomInstructions,
         })
       : buildLeafSummaryPrompt({
           text,
           mode,
           targetTokens,
           previousSummary: options?.previousSummary,
-          customInstructions: params.customInstructions,
+          customInstructions: effectiveCustomInstructions,
         });
 
     let lastAuthError: LcmProviderAuthError | undefined;
