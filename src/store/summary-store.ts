@@ -7,7 +7,7 @@ import {
 } from "../db/context-ordinals.js";
 import { withDatabaseTransaction } from "../transaction-mutex.js";
 import { appendConversationScopeConstraint } from "./conversation-scope.js";
-import { sanitizeFts5Query } from "./fts5-sanitize.js";
+import { buildAnyTermFts5Query, sanitizeFts5Query } from "./fts5-sanitize.js";
 import { buildLikeSearchPlan, containsCjk, createFallbackSnippet } from "./full-text-fallback.js";
 import { parseUtcTimestamp, parseUtcTimestampOrNull } from "./parse-utc-timestamp.js";
 import { buildFtsOrderBy, type SearchSort } from "./full-text-sort.js";
@@ -82,6 +82,7 @@ export type ContextItemRecord = {
 };
 
 export type SummarySearchInput = {
+  queryForm?: "all_terms" | "any_term";
   conversationId?: number;
   conversationIds?: number[];
   query: string;
@@ -1202,8 +1203,12 @@ export class SummaryStore {
     }
     if (this.fts5Available) {
       try {
+        const match = input.queryForm === "any_term"
+          ? buildAnyTermFts5Query(input.query)
+          : sanitizeFts5Query(input.query);
+        if (!match) return [];
         return this.searchFullText(
-          input.query,
+          match,
           limit,
           input.conversationId,
           input.conversationIds,
@@ -1212,16 +1217,10 @@ export class SummaryStore {
           input.sort,
         );
       } catch {
-        return this.searchLike(
-          input.query,
-          limit,
-          input.conversationId,
-          input.conversationIds,
-          input.since,
-          input.before,
-        );
+        // A failed FTS retry must not repeat the strict LIKE scan.
       }
     }
+    if (input.queryForm === "any_term") return [];
     return this.searchLike(
       input.query,
       limit,
@@ -1233,7 +1232,7 @@ export class SummaryStore {
   }
 
   private searchFullText(
-    query: string,
+    match: string,
     limit: number,
     conversationId?: number,
     conversationIds?: number[],
@@ -1242,7 +1241,7 @@ export class SummaryStore {
     sort?: SearchSort,
   ): SummarySearchResult[] {
     const where: string[] = ["summaries_fts MATCH ?"];
-    const args: Array<string | number> = [sanitizeFts5Query(query)];
+    const args: Array<string | number> = [match];
     appendConversationScopeConstraint({
       where,
       args,

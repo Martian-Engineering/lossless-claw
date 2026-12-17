@@ -26,7 +26,7 @@ function formatDisplayTime(
 const LcmGrepSchema = Type.Object({
   pattern: Type.String({
     description:
-      'Search pattern. Interpreted as regex when mode is "regex", or as an FTS5 text query when mode is "full_text". In full_text mode, FTS5 defaults to AND matching, so prefer 1-3 distinctive terms or one quoted multi-word phrase instead of padding with synonyms or extra keywords. Regex syntax such as alternation (`A|B`) requires regex mode.',
+      'Search pattern. Interpreted as regex when mode is "regex", or as an FTS5 text query when mode is "full_text". In full_text mode, FTS5 defaults to AND matching, so prefer 1-3 distinctive terms or one quoted multi-word phrase instead of padding with synonyms or extra keywords. Empty multi-term FTS5 searches retry once with any term. Regex syntax such as alternation (`A|B`) requires regex mode.',
   }),
   mode: Type.Optional(
     Type.String({
@@ -169,7 +169,7 @@ export function createLcmGrepTool(input: {
       "Use this to find specific content that may have been compacted away from " +
       "active context, or to search within the first 512000 bytes of externalized files " +
       "(scope='files') when a previous lcm_describe result was truncated. " +
-      "In full_text mode, queries use FTS5 AND semantics by default, so keep them short and focused; quoted phrases stay intact and optional sort modes can prioritize relevance for older topics. Returns matching snippets with their summary/message/file IDs " +
+      "In full_text mode, queries use FTS5 AND semantics by default, so keep them short and focused; quoted phrases stay intact and optional sort modes can prioritize relevance for older topics. Empty multi-term FTS5 searches retry once with any term. Returns matching snippets with their summary/message/file IDs " +
       "for follow-up with lcm_expand or lcm_describe.",
     parameters: LcmGrepSchema,
     async execute(_toolCallId, params) {
@@ -258,7 +258,7 @@ export function createLcmGrepTool(input: {
       const lines: string[] = [];
       lines.push("## LCM Grep Results");
       lines.push(`**Pattern:** \`${pattern}\``);
-      lines.push(`**Mode:** ${mode} | **Scope:** ${scope} | **Sort:** ${effectiveSort}`);
+      lines.push(`**Mode:** ${mode} | **Scope:** ${scope} | **Sort:** ${result.broadened ? "relevance" : effectiveSort}`);
       if (conversationScope.allConversations) {
         lines.push("**Conversation scope:** all conversations");
       } else if (conversationScope.conversationId != null) {
@@ -282,6 +282,9 @@ export function createLcmGrepTool(input: {
         );
       }
       lines.push(`**Total matches:** ${result.totalMatches}`);
+      if (result.broadened) {
+        lines.push("**Query broadened:** No hit had every term. Showing any-term matches by relevance.");
+      }
       if (result.scanLimited) {
         lines.push(
           mode === "regex"
@@ -363,6 +366,7 @@ export function createLcmGrepTool(input: {
             ? { fileScanByteLimit: DEFAULT_LARGE_FILE_SEARCH_MAX_BYTES }
             : {}),
           totalMatches: result.totalMatches,
+          ...(result.broadened ? { broadened: result.broadened } : {}),
           ...(result.scanLimited ? { scanLimited: true } : {}),
           text,
           messages: result.messages.map((msg) => ({

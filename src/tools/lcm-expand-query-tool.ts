@@ -52,7 +52,7 @@ function createLcmExpandQuerySchema(dynamicToolTimeoutMs: number) {
     query: Type.Optional(
       Type.String({
         description:
-          "FTS5 query used to find summaries via the same full-text search path as lcm_grep before expansion. Use 1-3 distinctive terms or a quoted phrase; FTS5 defaults to AND matching, so extra terms make matches stricter. Required when summaryIds is not provided.",
+          "FTS5 query used to find summaries via the same full-text search path as lcm_grep before expansion. Use 1-3 distinctive terms or a quoted phrase; FTS5 defaults to AND matching, so extra terms make matches stricter. Empty multi-term FTS5 searches retry once with any term. Required when summaryIds is not provided.",
       }),
     ),
     prompt: Type.String({
@@ -108,6 +108,7 @@ type ConversationBreakdown = {
 };
 
 type ExpandQueryReply = {
+  broadened?: "any_term";
   answer: string;
   citedIds: string[];
   sourceConversationIds: number[];
@@ -239,6 +240,7 @@ function compareConversationBuckets(left: ConversationBucket, right: Conversatio
 }
 
 function buildExpandQueryReply(params: {
+  broadened?: "any_term";
   answer: string;
   citedIds: string[];
   sourceConversationIds: number[];
@@ -251,6 +253,7 @@ function buildExpandQueryReply(params: {
 
   return {
     answer: params.answer,
+    ...(params.broadened ? { broadened: params.broadened } : {}),
     citedIds: normalizeSummaryIds(params.citedIds),
     sourceConversationIds,
     ...(sourceConversationIds.length === 1
@@ -482,7 +485,8 @@ async function resolveSummaryCandidates(params: {
   query?: string;
   conversationId?: number;
   conversationIds?: number[];
-}): Promise<SummaryCandidate[]> {
+}): Promise<{ candidates: SummaryCandidate[]; broadened?: "any_term" }> {
+  let broadened: "any_term" | undefined;
   const retrieval = params.lcm.getRetrieval();
   const candidates = new Map<string, SummaryCandidate>();
 
@@ -519,6 +523,7 @@ async function resolveSummaryCandidates(params: {
       conversationId: params.conversationId,
       conversationIds: params.conversationIds,
     });
+    broadened = grepResult.broadened;
     for (const summary of grepResult.summaries) {
       upsertSummaryCandidate(candidates, {
         summaryId: summary.summaryId,
@@ -547,6 +552,7 @@ async function resolveSummaryCandidates(params: {
           conversationId: params.conversationId,
           conversationIds: params.conversationIds,
         });
+        broadened = messageResult.broadened;
         const messageIdsByConversationId = new Map<number, number[]>();
         for (const message of messageResult.messages) {
           const messageIds = messageIdsByConversationId.get(message.conversationId) ?? [];
@@ -589,7 +595,7 @@ async function resolveSummaryCandidates(params: {
     }
   }
 
-  return Array.from(candidates.values());
+  return { candidates: Array.from(candidates.values()), broadened };
 }
 
 /**
@@ -751,7 +757,7 @@ export function createLcmExpandQueryTool(input: {
           });
         }
 
-        const candidates = await resolveSummaryCandidates({
+        const { candidates, broadened } = await resolveSummaryCandidates({
           lcm,
           explicitSummaryIds,
           query: query || undefined,
@@ -846,6 +852,7 @@ export function createLcmExpandQueryTool(input: {
 
           return jsonResult(
             buildExpandQueryReply({
+              broadened,
               answer: delegatedReply.answer,
               citedIds: delegatedReply.citedIds,
               sourceConversationIds: [sourceConversationId],
@@ -921,6 +928,7 @@ export function createLcmExpandQueryTool(input: {
 
         return jsonResult(
           buildExpandQueryReply({
+            broadened,
             answer: synthesizeConversationAnswers({
               prompt,
               results: bucketResults,
