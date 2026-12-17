@@ -504,3 +504,32 @@ describe("foreground compaction before pressure eviction", () => {
     expect(complete).toHaveBeenCalledTimes(calls);
   });
 });
+
+it("does not create compaction debt for live-only pressure without stored context", async () => {
+  const { engine, complete } = fixture();
+  const sessionId = "internal-session-effects-skill-workshop-review_synthetic";
+  const { conversationId } = await engine.getConversationStore().createConversation({ sessionId });
+  const messages = [
+    makeMessage({ role: "user", content: "unpersisted host input ".repeat(6_000) }),
+    makeMessage({ role: "assistant", content: "received" }),
+    makeMessage({ role: "user", content: "recent question" }),
+  ];
+  const original = structuredClone(messages);
+  const output = await engine.assemble({ sessionId, messages, tokenBudget: BUDGET, prompt: "Continue" });
+  expect(output.estimatedTokens).toBeLessThanOrEqual(BUDGET);
+  expect(JSON.stringify(output.messages)).toContain("recent question");
+  expect(messages).toEqual(original);
+  expect(complete).not.toHaveBeenCalled();
+  expect(await engine.getSummaryStore().getContextItems(conversationId)).toEqual([]);
+  expect(await engine.getCompactionMaintenanceStore().getConversationCompactionMaintenance(conversationId)).toBeNull();
+});
+
+it("preserves existing debt when no stored context is available to compact", async () => {
+  const { engine } = fixture();
+  const { conversationId } = await engine.getConversationStore().createConversation({ sessionId: SESSION });
+  const store = engine.getCompactionMaintenanceStore();
+  await store.requestProactiveCompactionDebt({ conversationId, reason: "threshold", tokenBudget: BUDGET });
+  const before = await store.getConversationCompactionMaintenance(conversationId);
+  await assemble(engine, [makeMessage({ role: "user", content: "new unpersisted input ".repeat(6_000) })]);
+  expect(await store.getConversationCompactionMaintenance(conversationId)).toEqual(before);
+});
