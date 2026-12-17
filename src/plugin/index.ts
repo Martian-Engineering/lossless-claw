@@ -19,6 +19,7 @@ import type {
 import { resolveLcmConfigWithDiagnostics, resolveOpenclawStateDir } from "../db/config.js";
 import type { LcmConfig } from "../db/config.js";
 import { closeLcmConnection, createLcmDatabaseConnection, normalizePath } from "../db/connection.js";
+import { sqliteInfo } from "../db/sqlite-info.js";
 import { LcmContextEngine } from "../engine.js";
 import { bindRuntimeExpansionGrantDatabase } from "../expansion-auth.js";
 import { createLcmLogger, describeLogError } from "../lcm-log.js";
@@ -1793,6 +1794,14 @@ const lcmPlugin = {
       const nextDatabase = createLcmDatabaseConnection(dbPath);
       try {
         const nextEngine = new LcmContextEngine(deps, nextDatabase);
+        const { warning } = sqliteInfo(nextDatabase);
+        if (warning) {
+          logStartupBannerOnce({
+            key: "sqlite-wal-reset",
+            log: (message) => (deps.log.hostWarn ?? deps.log.warn)(message),
+            message: `[lcm] ${warning}`,
+          });
+        }
         unbindExpansionGrants = bindRuntimeExpansionGrantDatabase(nextDatabase);
         database = nextDatabase;
         lcm = nextEngine;

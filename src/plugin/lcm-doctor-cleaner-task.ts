@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { checkFtsIntegrity, type FtsChecks } from "../db/sqlite-info.js";
 import { Worker } from "node:worker_threads";
 import { resolveBundledWorkerUrl } from "../bundled-worker.js";
 import { getFileBackedDatabasePath } from "../db/connection.js";
@@ -11,6 +12,7 @@ import {
 } from "./lcm-doctor-cleaners.js";
 
 export type DoctorCleanerTask =
+  | { kind: "integrity"; databasePath: string }
   | {
       kind: "scan";
       databasePath: string;
@@ -26,6 +28,7 @@ export type DoctorCleanerTask =
     };
 
 export type DoctorCleanerTaskResult =
+  | { kind: "integrity"; checks: FtsChecks }
   | { kind: "scan"; scan: DoctorCleanerScan }
   | {
       kind: "apply";
@@ -63,6 +66,9 @@ export function runDoctorCleanerTaskInProcess(
   db: DatabaseSync,
   task: DoctorCleanerTask,
 ): DoctorCleanerTaskResult {
+  if (task.kind === "integrity") {
+    return { kind: "integrity", checks: checkFtsIntegrity(task.databasePath) };
+  }
   if (task.kind === "scan") {
     return { kind: "scan", scan: scanDoctorCleaners(db, task.filterIds, task.agentIds) };
   }
