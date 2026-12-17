@@ -110,6 +110,19 @@ describe("commitTurn budget without a current host allowance", () => {
     )).toBe(true);
   });
 
+  it("uses the configured fallback for a fresh commit without replacing a remembered host allowance", async () => {
+    const engine = createEngineWithConfig({ defaultTokenBudget: 320_000 });
+    const budgets = captureEvaluatedBudgets(engine);
+
+    await engine.commitTurn(commitParams(0));
+    await assembleWithBudget(engine, 64_000);
+    await engine.commitTurn(commitParams(1));
+    await engine.commitTurn(commitParams(2, { runtimeSettings: hostSettings(500_000) }));
+    await engine.commitTurn(commitParams(3));
+
+    expect(budgets).toEqual([320_000, 64_000, 500_000, 500_000]);
+  });
+
   it("lets a current host budget win and remembers it as the latest allowance", async () => {
     const engine = createEngine();
     await engine.commitTurn(commitParams(0));
