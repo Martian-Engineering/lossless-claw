@@ -99,6 +99,10 @@ export type SummarySearchResult = {
   snippet: string;
   /** Effective search timestamp: latest covered content when known, else row creation time. */
   createdAt: Date;
+  /** Earliest source time the summary covers, or null when it was not recorded. */
+  earliestAt: Date | null;
+  /** Latest source time the summary covers, or null when it was not recorded. */
+  latestAt: Date | null;
   rank?: number;
 };
 
@@ -211,6 +215,8 @@ interface SummarySearchRow {
   kind: SummaryKind;
   snippet: string;
   rank: number;
+  earliest_at: string | null;
+  latest_at: string | null;
   created_at: string;
 }
 
@@ -318,6 +324,8 @@ function toSearchResult(row: SummarySearchRow): SummarySearchResult {
     kind: row.kind,
     snippet: row.snippet,
     createdAt: parseUtcTimestamp(row.created_at),
+    earliestAt: parseUtcTimestampOrNull(row.earliest_at),
+    latestAt: parseUtcTimestampOrNull(row.latest_at),
     rank: row.rank,
   };
 }
@@ -1267,6 +1275,8 @@ export class SummaryStore {
          s.kind,
          snippet(summaries_fts, 1, '', '', '...', 32) AS snippet,
          rank,
+         s.earliest_at,
+         s.latest_at,
          ${SUMMARY_SEARCH_TIME_EXPR} AS created_at
        FROM summaries_fts
        JOIN summaries s ON s.summary_id = summaries_fts.summary_id
@@ -1329,6 +1339,8 @@ export class SummaryStore {
       kind: row.kind,
       snippet: createFallbackSnippet(row.content, plan.terms),
       createdAt: parseUtcTimestamp(row.created_at),
+      earliestAt: parseUtcTimestampOrNull(row.earliest_at),
+      latestAt: parseUtcTimestampOrNull(row.latest_at),
       rank: 0,
     }));
   }
@@ -1425,6 +1437,8 @@ export class SummaryStore {
          s.kind,
          snippet(summaries_fts_cjk, 1, '', '', '...', 32) AS snippet,
          rank,
+         s.earliest_at,
+         s.latest_at,
          ${SUMMARY_SEARCH_TIME_EXPR} AS created_at
        FROM summaries_fts_cjk f
        JOIN summaries s ON s.summary_id = f.summary_id
@@ -1517,6 +1531,8 @@ export class SummaryStore {
       kind: row.kind,
       snippet: createFallbackSnippet(row.content, snippetTerms),
       createdAt: new Date(row.created_at),
+      earliestAt: parseUtcTimestampOrNull(row.earliest_at),
+      latestAt: parseUtcTimestampOrNull(row.latest_at),
       rank: 0,
     }));
   }
@@ -1586,6 +1602,8 @@ export class SummaryStore {
           kind: row.kind,
           snippet: match[0],
           createdAt: parseUtcTimestamp(row.created_at),
+          earliestAt: parseUtcTimestampOrNull(row.earliest_at),
+          latestAt: parseUtcTimestampOrNull(row.latest_at),
           rank: 0,
         });
       }

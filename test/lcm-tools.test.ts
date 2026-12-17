@@ -408,6 +408,108 @@ describe("LCM tools session scoping", () => {
     expect(text).toContain("deployment timeline");
   });
 
+  it("lcm_grep shows the covered time span on summary hits", async () => {
+    const timezone = "UTC";
+    const spanStart = new Date("2026-10-01T09:12:00.000Z");
+    const spanEnd = new Date("2026-10-03T18:40:00.000Z");
+    const pointTime = new Date("2026-10-04T08:00:00.000Z");
+    const writtenAt = new Date("2026-10-05T12:30:00.000Z");
+    const retrieval = {
+      grep: vi.fn(async () => ({
+        messages: [],
+        summaries: [
+          {
+            summaryId: "sum_leaf_span",
+            conversationId: 42,
+            kind: "leaf",
+            snippet: "leaf with a span",
+            createdAt: spanEnd,
+            earliestAt: spanStart,
+            latestAt: spanEnd,
+            rank: 0,
+          },
+          {
+            summaryId: "sum_condensed_span",
+            conversationId: 42,
+            kind: "condensed",
+            snippet: "condensed with a span",
+            createdAt: spanEnd,
+            earliestAt: spanStart,
+            latestAt: spanEnd,
+            rank: 0,
+          },
+          {
+            summaryId: "sum_point",
+            conversationId: 42,
+            kind: "leaf",
+            snippet: "leaf at one moment",
+            createdAt: pointTime,
+            earliestAt: pointTime,
+            latestAt: pointTime,
+            rank: 0,
+          },
+          {
+            summaryId: "sum_unknown",
+            conversationId: 42,
+            kind: "leaf",
+            snippet: "leaf without a recorded span",
+            createdAt: writtenAt,
+            earliestAt: null,
+            latestAt: null,
+            rank: 0,
+          },
+        ],
+        totalMatches: 4,
+      })),
+      expand: vi.fn(),
+      describe: vi.fn(),
+    };
+
+    const tool = createLcmGrepTool({
+      deps: makeDeps(),
+      lcm: buildLcmEngine({ retrieval, conversationId: 42, timezone }) as never,
+      sessionId: "session-1",
+    });
+    const result = await tool.execute("call-span", { pattern: "leaf", scope: "summaries" });
+
+    const text = (result.content[0] as { text: string }).text;
+    const span = `${formatTimestamp(spanStart, timezone)} to ${formatTimestamp(spanEnd, timezone)}`;
+    expect(text).toContain(`[conv=42 sum_leaf_span] (leaf, ${span}): leaf with a span`);
+    expect(text).toContain(`[conv=42 sum_condensed_span] (condensed, ${span}): condensed with a span`);
+    expect(text).toContain(
+      `[conv=42 sum_point] (leaf, ${formatTimestamp(pointTime, timezone)}): leaf at one moment`,
+    );
+    expect(text).toContain(
+      `[conv=42 sum_unknown] (leaf, written ${formatTimestamp(writtenAt, timezone)}): leaf without a recorded span`,
+    );
+
+    const details = result.details as { summaries?: Array<Record<string, unknown>> };
+    expect(details.summaries).toEqual([
+      expect.objectContaining({
+        summaryId: "sum_leaf_span",
+        createdAt: spanEnd.toISOString(),
+        earliestAt: spanStart.toISOString(),
+        latestAt: spanEnd.toISOString(),
+      }),
+      expect.objectContaining({
+        summaryId: "sum_condensed_span",
+        earliestAt: spanStart.toISOString(),
+        latestAt: spanEnd.toISOString(),
+      }),
+      expect.objectContaining({
+        summaryId: "sum_point",
+        earliestAt: pointTime.toISOString(),
+        latestAt: pointTime.toISOString(),
+      }),
+      expect.objectContaining({
+        summaryId: "sum_unknown",
+        createdAt: writtenAt.toISOString(),
+        earliestAt: null,
+        latestAt: null,
+      }),
+    ]);
+  });
+
   it("lcm_grep forwards full-text sort mode and reports it in output", async () => {
     const retrieval = {
       grep: vi.fn(async () => ({
