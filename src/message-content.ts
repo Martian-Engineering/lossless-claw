@@ -749,6 +749,10 @@ export function buildMessageParts(params: {
     const metadataRecord = block.metadata.raw as Record<string, unknown> | undefined;
     const rawBlockType = safeString(metadataRecord?.rawType) ?? block.type;
     const partType = toPartType(rawBlockType);
+    // Externalization preserves authored ids on these plain-text tool results
+    // when the envelope carries none.
+    const isTextToolResult =
+      (role === "tool" || role === "toolResult") && isTextBlock(metadataRecord);
     const rawBlock =
       metadataRecord && rawBlockType !== block.type
         ? {
@@ -756,14 +760,18 @@ export function buildMessageParts(params: {
             type: rawBlockType,
           }
         : (metadataRecord ?? message.content[ordinal]);
+    const blockId = safeString(metadataRecord?.id);
     const toolCallId =
       safeString(metadataRecord?.toolCallId) ??
       safeString(metadataRecord?.tool_call_id) ??
       safeString(metadataRecord?.toolUseId) ??
       safeString(metadataRecord?.tool_use_id) ??
       safeString(metadataRecord?.call_id) ??
-      (partType === "tool" ? safeString(metadataRecord?.id) : undefined) ??
-      topLevelToolCallId;
+      (partType === "tool" ? blockId : undefined) ??
+      topLevelToolCallId ??
+      // A text block's generic `id` is only a fallback: the envelope call id
+      // pairs the result with its call and matches rows stored before this.
+      (isTextToolResult ? blockId : undefined);
 
     parts.push({
       sessionId,
@@ -943,6 +951,39 @@ export function isOpenClawRuntimeContextLeak(stored: Pick<StoredMessage, "role" 
     stored.role === "assistant" &&
     stored.content.trimStart().startsWith(OPENCLAW_RUNTIME_CONTEXT_SENTINEL)
   );
+}
+
+/**
+ * Storage policy decided by the payload alone, independent of stored rows:
+ * true for an assistant message that failed or was aborted without content
+ * (the provider error a host appends when a request fails, for example on
+ * context overflow) and for a leaked OpenClaw runtime-context block.
+ * Ingestion never creates a row for such a message, so its transcript entry
+ * can never be anchored.
+ */
+export function isDeclinedByPayloadStoragePolicy(message: AgentMessage): boolean {
+  if (message.role === "assistant") {
+    const topLevel = message as unknown as Record<string, unknown>;
+    const stopReason =
+      typeof topLevel.stopReason === "string"
+        ? topLevel.stopReason
+        : typeof topLevel.stop_reason === "string"
+          ? topLevel.stop_reason
+          : undefined;
+    if (stopReason === "error" || stopReason === "aborted") {
+      const content = topLevel.content;
+      if (
+        content === undefined ||
+        content === null ||
+        content === "" ||
+        (Array.isArray(content) && content.length === 0)
+      ) {
+        return true;
+      }
+    }
+  }
+  // Same role/content toStoredMessage yields, without token accounting.
+  return isOpenClawRuntimeContextLeak(toStoredMessageIdentity(message));
 }
 
 export function isLikelyInjectedDeliveryOnlyTranscript(messages: AgentMessage[]): boolean {

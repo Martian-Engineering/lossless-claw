@@ -2,9 +2,10 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeLcmConnection } from "../src/db/connection.js";
 import type {
+  AgentMessage,
   ContextEngine,
   TranscriptEntryAnchor,
   TranscriptTurnAdmission,
@@ -20,12 +21,17 @@ import {
   tempDirs,
 } from "./helpers.js";
 import { attachTranscriptEntryMeta } from "../src/transcript.js";
+import { canonicalizeTurnPayloadRecursive } from "../src/turn-advancement-hash.js";
 
 afterEach(cleanupEngineTestState);
 
 /** Receipt produced for the default fixture by lossless-claw 1.0.0-beta.1. */
 const BETA_1_RECEIPT_HASH =
   "894ebf9d9233e5d8ceb3da959cac9a4bb2ebf422633e65cacb4750fdbb8c8dfb";
+
+/** Receipt produced for the default fixture by lossless-claw 1.3.0. */
+const CURRENT_RECEIPT_HASH =
+  "4fec8fbe60dc94bd071334f63a6eae94324b0994052af03d0cfac716106eed6a";
 
 function buildCommitTurnParams(overrides?: {
   advancementKey?: string;
@@ -390,6 +396,104 @@ describe("LcmContextEngine commitTurn", () => {
 
     await expect(engine.commitTurn(params)).resolves.toEqual({ status: "duplicate" });
     expect(await readStoredMessages(engine)).toHaveLength(2);
+  });
+
+  it("keeps the current receipt hash format byte-stable", async () => {
+    const engine = createEngine();
+    const params = buildCommitTurnParams();
+
+    await engine.commitTurn(params);
+
+    // Receipts written by 1.3.0 must keep matching host retries after upgrade.
+    expect(
+      getEngineDatabase(engine)
+        .prepare("SELECT payload_hash FROM turn_advancements WHERE advancement_key = ?")
+        .get(params.advancementKey),
+    ).toEqual({ payload_hash: CURRENT_RECEIPT_HASH });
+  });
+
+  describe("deeply nested payloads", () => {
+    // Deeper than the original recursive canonicalization can walk (~2k), yet
+    // within native JSON on every supported Node (~4.1k on Node 22).
+    const DEPTH = 3_000;
+
+    /** One synthetic tool result whose JSON block nests `depth` objects deep. */
+    function buildDeepToolTurn(leaf: string) {
+      let value: unknown = { leaf };
+      for (let level = 0; level < DEPTH; level += 1) {
+        value = { child: value };
+      }
+      const deepBlock = { type: "json", value };
+      const params = buildCommitTurnParams({ advancementKey: "deep-turn" });
+      params.admission = { ...params.admission, logicalTurnId: "deep-turn" };
+      params.terminal = {
+        ...params.terminal,
+        activeMessagePosition: params.admission.activeMessagePosition + 2,
+        rawSeq: params.admission.rawSeq + 2,
+      };
+      params.messages = [
+        makeMessage({ role: "user", content: "inspect the tree", timestamp: 2_000 }),
+        {
+          role: "toolResult",
+          toolCallId: "deep-call",
+          toolName: "tree",
+          content: [{ type: "text", text: "tree result" }, deepBlock],
+          isError: false,
+          timestamp: 2_500,
+        } as unknown as AgentMessage,
+        makeMessage({ role: "assistant", content: "tree inspected", timestamp: 3_000 }),
+      ];
+      // A durable host replays the turn after a JSON round trip.
+      return { params: JSON.parse(JSON.stringify(params)) as typeof params, deepBlock };
+    }
+
+    it("uses a fixture the original canonicalization could not hash", () => {
+      const { params } = buildDeepToolTurn("ok");
+      expect(() => canonicalizeTurnPayloadRecursive(params.messages)).toThrow(RangeError);
+    });
+
+    beforeEach(() => {
+      // The fake transcript host clones events with structuredClone, which
+      // recurses per level in V8. Real transcripts are read back from JSON,
+      // whose parser does not, so mirror that for these fixtures only.
+      vi.spyOn(globalThis, "structuredClone").mockImplementation(
+        (value: unknown) => (value === undefined ? value : JSON.parse(JSON.stringify(value))) as never,
+      );
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("commits and replays a JSON-replayable turn without overflowing the stack", async () => {
+      const engine = createEngine();
+      const { params, deepBlock } = buildDeepToolTurn("ok");
+
+      await expect(engine.commitTurn(params)).resolves.toEqual({ status: "committed" });
+      await expect(
+        engine.commitTurn(JSON.parse(JSON.stringify(params)) as typeof params),
+      ).resolves.toEqual({ status: "duplicate" });
+
+      const stored = await readStoredMessages(engine);
+      expect(stored.map((message) => message.role)).toEqual(["user", "tool", "assistant"]);
+      const parts = await engine.getConversationStore().getMessageParts(stored[1]!.messageId);
+      const deepPart = parts.find((part) => part.partType === "agent");
+      // Compare serialized forms: recursive deep equality would overflow here.
+      expect(JSON.stringify(JSON.parse(deepPart!.metadata!).raw)).toBe(JSON.stringify(deepBlock));
+      expect(
+        getEngineDatabase(engine).prepare("SELECT count(*) AS count FROM turn_advancements").get(),
+      ).toEqual({ count: 1 });
+    });
+
+    it("fails closed when a replay changes a deeply nested leaf", async () => {
+      const engine = createEngine();
+      await engine.commitTurn(buildDeepToolTurn("ok").params);
+
+      await expect(engine.commitTurn(buildDeepToolTurn("changed").params)).rejects.toThrow(
+        "context-engine advancement key collision: deep-turn",
+      );
+      expect(await readStoredMessages(engine)).toHaveLength(3);
+    });
   });
 
   it("includes the admitted user message in retry identity", async () => {

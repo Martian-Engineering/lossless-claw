@@ -409,7 +409,7 @@ Automatic compaction is threshold-only:
 
 Lossless still records prompt-cache telemetry for status and diagnostics, but cache hotness no longer delays threshold debt. Legacy `cacheAwareCompaction.*` and `dynamicLeafChunkTokens.*` settings remain accepted so existing OpenClaw config continues to load, but they do not change automatic compaction behavior.
 
-Forced budget recovery first synchronizes OpenClaw's authoritative visible transcript through delta ingestion, including a first turn that has not reached `afterTurn`. It may summarize older, fully matched assistant/tool groups within the current turn while retaining the initiating user and a recent raw suffix bounded by `freshTailCount` and `freshTailMaxTokens`. When `freshTailMaxTokens` is unset, recovery bounds that suffix to 25% of its target token count, so a count-only tail filled with large tool results cannot leave nothing compactable. The same cap applies to earlier turns inside the count-only tail during forced recovery. A tool group is never split across the boundary. Incomplete or ambiguous groups block further in-turn compaction; uncertain transcript coverage refuses this exception. Persisted messages and tool payloads remain available for recall. Recovery summaries stay in chronological order as untrusted assistant history so they do not become a new user boundary. Routine threshold compaction and pending summary preparation retain their newest-user protection; outside that turn they use the default fresh-tail cap described for `freshTailMaxTokens`. A protected or unresolved suffix can still exceed the provider budget; recovery does not guarantee every overflow is recoverable.
+Forced budget recovery first synchronizes OpenClaw's authoritative visible transcript through delta ingestion, including a first turn that has not reached `afterTurn`. It may summarize older, fully matched assistant/tool groups within the current turn while retaining the initiating user and a recent raw suffix bounded by `freshTailCount` and `freshTailMaxTokens`. When `freshTailMaxTokens` is unset, recovery bounds that suffix to 25% of its target token count, so a count-only tail filled with large tool results cannot leave nothing compactable. The same cap applies to earlier turns inside the count-only tail during forced recovery. A tool group is never split across the boundary. Incomplete or ambiguous groups block further in-turn compaction; uncertain transcript coverage refuses this exception. Coverage means every current-turn entry is stored under its own transcript id, in visible order; the only entries exempt are those ingestion never stores, such as the empty provider error a failed overflow request leaves as the newest entry. Persisted messages and tool payloads remain available for recall. Recovery summaries stay in chronological order as untrusted assistant history so they do not become a new user boundary. Routine threshold compaction and pending summary preparation retain their newest-user protection; outside that turn they use the default fresh-tail cap described for `freshTailMaxTokens`. A protected or unresolved suffix can still exceed the provider budget; recovery does not guarantee every overflow is recoverable.
 
 OpenClaw 2026.9.8 may consume terminal assistant `MEDIA:` directives when
 delivering attachments, leaving canonical model text plus host-recorded delivery
@@ -515,8 +515,8 @@ This keeps long-term history available while still giving users a real clean-sla
 - deferred mode records a single coalesced maintenance debt row per conversation
 - after-turn threshold pressure records debt with reason `"threshold"`; unresolved pre-assembly pressure uses `"assembly-pressure"`
 - `maintain()` consumes threshold debt when the host explicitly opts in to deferred execution
-- Maintenance uses a valid current host `runtimeSettings.limits.promptTokenBudget`, then `runtimeContext.tokenBudget`, before a queued request or the conservative 128,000-token fallback. When a lifecycle call also supplies a direct budget, the smaller direct/host-settings allowance wins. These optional settings use the existing OpenClaw 2026.9.2 contract; missing host policy retains conservative behavior. `maxAssemblyTokenBudget` remains a ceiling, not a fallback or model-window declaration.
-- A current host allowance supersedes the historical budget stored with deferred debt, including when a previously published batch is revalidated during backoff. Smaller current allowances remain authoritative. Without a current allowance, maintenance retains the stricter recorded/request-or-default budget; it does not infer capacity from model names or cache an earlier model's allowance across engine recreation.
+- Maintenance uses a valid current host `runtimeSettings.limits.promptTokenBudget`, then `runtimeContext.tokenBudget`, then the latest host allowance this engine saw for the conversation (for example the last `assemble()` budget), before a queued request or the conservative 128,000-token fallback. After-turn and `commitTurn()` evaluation use the same order, so hosts that omit a budget on the commit path no longer fall back to 128,000 once the conversation has assembled with one; the `tokenBudget not provided; using default 128000` warning is logged only when no host allowance is known. When a lifecycle call also supplies a direct budget, the smaller direct/host-settings allowance wins. These optional settings use the existing OpenClaw 2026.9.2 contract; missing host policy retains conservative behavior. `maxAssemblyTokenBudget` remains a ceiling, not a fallback or model-window declaration.
+- A current host allowance supersedes the historical budget stored with deferred debt, including when a previously published batch is revalidated during backoff. Smaller current allowances remain authoritative. The remembered allowance counts as current because it is the newest host value for the conversation. Without a current or remembered allowance, maintenance retains the stricter recorded/request-or-default budget; it does not infer capacity from model names, and the remembered allowance is in-memory only, so it does not survive engine recreation.
 - `assemble()` measures the full projection before eviction, including serialized payloads and uncovered volatile live inputs. It tries ready publication above 75% pressure with pending debt, or above the 90% serialized clamp threshold even without debt
 - if publication does not reach the configured `contextThreshold` target (capped at 90%), assembly can wait for one bounded foreground preparation pass and publication. Generation respects `maxSweepIterations`, summarizer timeouts, spend limits, cooldowns, and active background ownership; publication does not require generation permission
 - assembly rebuilds and remeasures after publication. The `assemble: foreground compaction` log distinguishes `reduced`, `reachedTarget`, `pending`, and `reason`. Remaining work retains debt; protected-tail pressure or unavailable generation falls back to bounded context without deleting persisted history
@@ -553,7 +553,22 @@ SELECT summary_id, depth, token_count FROM summaries ORDER BY token_count DESC L
 Back it up with:
 
 ```bash
-cp "${OPENCLAW_STATE_DIR:-$HOME/.openclaw}/lcm.db" "${OPENCLAW_STATE_DIR:-$HOME/.openclaw}/lcm.db.backup"
+openclaw backup create --verify
+```
+
+The plugin manifest declares the default `lcm.db` and `lcm-files` as durable
+backup resources, so OpenClaw 2026.10.10 and later capture `lcm.db` with SQLite's
+online backup API (a consistent snapshot, verified in the archive's SQLite
+inventory) instead of copying the live database and its `-wal`/`-shm` files.
+OpenClaw 2026.9.2 to 2026.10.9 accept the declaration but still copy the files
+as bytes. The declaration only covers the default paths under the state
+directory: a custom `databasePath` (`LCM_DATABASE_PATH`) or `largeFilesDir`
+(`LCM_LARGE_FILES_DIR`) outside it is not covered; back those up yourself.
+
+For a standalone copy, use SQLite's online backup rather than `cp` (copying a
+live WAL-mode database can capture a torn state):
+
+```bash
 sqlite3 "${OPENCLAW_STATE_DIR:-$HOME/.openclaw}/lcm.db" ".backup ${OPENCLAW_STATE_DIR:-$HOME/.openclaw}/lcm.db.backup"
 ```
 

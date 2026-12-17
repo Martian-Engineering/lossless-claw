@@ -1474,6 +1474,9 @@ function createLcmDependencies(
           agentId: result.agentId,
           usage: result.usage,
           audit: result.audit,
+          // The summarizer reads stopReason to retry truncated output ("length")
+          // and to classify provider failures ("error").
+          ...(typeof result.stopReason === "string" ? { stopReason: result.stopReason } : {}),
           ...requestMetadata,
         };
       } catch (err) {

@@ -2140,6 +2140,41 @@ describe("LCM integration: compaction", () => {
     expect(result.finalTokens).toBeLessThanOrEqual(450);
   });
 
+  it("compactUntilUnder drains leaf passes to the protected tail instead of stopping at its target", async () => {
+    // Stored-token targets undercount tool payloads at the model boundary. A
+    // forced sweep that stops as soon as stored tokens dip under target leaves
+    // raw history that assembly's serialized clamp can only fit by evicting the
+    // summaries this sweep just created (#1382 after #1365).
+    const drainEngine = new CompactionEngine(convStore as any, sumStore as any, {
+      ...defaultCompactionConfig,
+      freshTailCount: 4,
+      leafChunkTokens: 600,
+    });
+    const messages = await ingestMessages(convStore, sumStore, 20, {
+      contentFn: (i) => `Turn ${i}: ${"q".repeat(1_200)}`,
+      tokenCountFn: () => 300,
+    });
+    const summarize = vi.fn(async () => "short leaf summary");
+
+    const result = await drainEngine.compactUntilUnder({
+      conversationId: CONV_ID,
+      tokenBudget: 10_000,
+      // Reachable after two of eight leaf chunks; the protected tail is 1,200.
+      targetTokens: 5_000,
+      currentTokens: 6_000,
+      summarize,
+    });
+
+    expect(result.success).toBe(true);
+    const items = await sumStore.getContextItems(CONV_ID);
+    const rawMessageIds = items
+      .filter((item) => item.itemType === "message")
+      .map((item) => item.messageId);
+    // Only the protected fresh tail stays raw; every older message is summarized.
+    expect(rawMessageIds).toEqual(messages.slice(-4).map((message) => message.messageId));
+    expect(items.some((item) => item.itemType === "summary")).toBe(true);
+  });
+
   it("evaluate returns shouldCompact=false when under threshold", async () => {
     await ingestMessages(convStore, sumStore, 2, {
       contentFn: () => "Short msg",
