@@ -384,6 +384,41 @@ describe("foreground compaction before pressure eviction", () => {
     expect(log.warn.mock.calls.flat().join("\n")).not.toMatch(/degraded live fallback|serialized budget clamp/);
   });
 
+  it("adopts a newly published summary after ambiguous raw coverage", async () => {
+    const { engine, log } = fixture();
+    const { messages } = await seed(engine, true);
+    const assembler = (engine as unknown as {
+      assembler: { assemble: (input: Record<string, unknown>) => Promise<{
+        messages: AgentMessage[];
+        estimatedTokens: number;
+        stats: { rawMessageCount: number; summaryCount: number; totalContextItems: number };
+      }> };
+    }).assembler;
+    const assembleCanonical = assembler.assemble.bind(assembler);
+
+    // Model the observed coverage-trails shape: the initial raw projection is
+    // ambiguous even though foreground compaction can publish a complete
+    // canonical summary prefix during the same assembly.
+    vi.spyOn(assembler, "assemble").mockImplementation(async input => {
+      const projection = await assembleCanonical(input);
+      if (projection.stats.summaryCount === 0 && input.tokenBudget === Number.MAX_SAFE_INTEGER) {
+        return { ...projection, messages: projection.messages.slice(1) };
+      }
+      return projection;
+    });
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const output = await assemble(engine, messages);
+      expect(JSON.stringify(output.messages)).toContain("Foreground summary");
+      expect(JSON.stringify(output.messages)).toContain("Inspect observation 5");
+      expect(JSON.stringify(output.messages)).toContain(SIGNATURE);
+      expect(output.estimatedTokens).toBeLessThan(BUDGET * 0.65);
+    }
+    expect(log.warn.mock.calls.flat().join("\n")).not.toMatch(
+      /bounded live fallback|degraded live fallback|serialized budget clamp/,
+    );
+  });
+
   it("retains debt when publication reduces canonical context but the protected tail exceeds target", async () => {
     const { engine, complete, log } = fixture({ freshTailCount: 16 });
     const { messages, conversationId } = await seed(engine);
