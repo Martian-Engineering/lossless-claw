@@ -326,6 +326,8 @@ describe("isDeclinedByPayloadStoragePolicy", () => {
     [{ role: "assistant", content: [{ type: "toolCall", id: "c", name: "read", arguments: {} }], stopReason: "error" }, false],
     [{ role: "assistant", content: [{ type: "text", text: "partial" }], stopReason: "error" }, false],
     [{ role: "assistant", content: [], stopReason: "stop" }, false],
+    [{ role: "assistant", model: "delivery-mirror", openclawDeliveryMirror: { kind: "model-fallback" }, content: [{ type: "text", text: "Model switched" }] }, true],
+    [{ role: "assistant", model: "delivery-mirror", openclawDeliveryMirror: { kind: "channel-final" }, content: [{ type: "text", text: "Delivered reply" }] }, false],
     [{ role: "user", content: "", stopReason: "error" }, false],
     [{ role: "toolResult", toolCallId: "c", content: [], stopReason: "error" }, false],
   ])("matches ingestion's payload-only decline rule: %j -> %s", (message, declined) => {
