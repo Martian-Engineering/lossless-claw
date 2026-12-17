@@ -962,6 +962,9 @@ export function isOpenClawRuntimeContextLeak(stored: Pick<StoredMessage, "role" 
  * can never be anchored.
  */
 export function isDeclinedByPayloadStoragePolicy(message: AgentMessage): boolean {
+  if (isOpenClawModelFallbackNotice(message)) {
+    return true;
+  }
   if (message.role === "assistant") {
     const topLevel = message as unknown as Record<string, unknown>;
     const stopReason =
