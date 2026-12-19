@@ -281,6 +281,7 @@ describe("sanitizeToolUseResultPairing", () => {
     toolName?: string;
     stopReason?: string;
     stop_reason?: string;
+    isError?: boolean;
   };
 
   const assistantToolUseIds = (messages: Msg[]): string[] => {
@@ -490,6 +491,102 @@ describe("sanitizeToolUseResultPairing", () => {
     );
     expect(warnings.length).toBe(1);
     expect(warnings[0]).toContain("duplicate assistant tool_use");
+  });
+
+  // -- Result reordered ahead of its call (no fabricated error) --
+
+  it("keeps a real result that appears before its tool call", () => {
+    const out = sanitizeToolUseResultPairing<Msg>([
+      { role: "user", content: [{ type: "text", text: "run the query" }] },
+      {
+        role: "toolResult",
+        toolCallId: "X",
+        toolName: "exec",
+        isError: false,
+        content: [{ type: "text", text: "REAL RESULT" }],
+      },
+      { role: "assistant", content: [{ type: "toolCall", id: "X", name: "exec" }] },
+    ]);
+
+    expect(out).toEqual([
+      { role: "user", content: [{ type: "text", text: "run the query" }] },
+      { role: "assistant", content: [{ type: "toolCall", id: "X", name: "exec" }] },
+      {
+        role: "toolResult",
+        toolCallId: "X",
+        toolName: "exec",
+        isError: false,
+        content: [{ type: "text", text: "REAL RESULT" }],
+      },
+    ]);
+  });
+
+  it("pairs a reordered result in a multi-call turn without synthesizing an error", () => {
+    const out = sanitizeToolUseResultPairing<Msg>([
+      {
+        role: "toolResult",
+        toolCallId: "B",
+        isError: false,
+        content: [{ type: "text", text: "real B" }],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "A", name: "bash" },
+          { type: "toolCall", id: "B", name: "bash" },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "A",
+        isError: false,
+        content: [{ type: "text", text: "real A" }],
+      },
+    ]);
+
+    expect(
+      out.filter((m) => m.role === "toolResult").map((m) => [m.toolCallId, m.content?.[0]?.text])
+    ).toEqual([
+      ["A", "real A"],
+      ["B", "real B"],
+    ]);
+  });
+
+  it("keeps a reordered result that appears between an earlier tool turn and its own call", () => {
+    const out = sanitizeToolUseResultPairing<Msg>([
+      { role: "assistant", content: [{ type: "toolCall", id: "A", name: "bash" }] },
+      {
+        role: "toolResult",
+        toolCallId: "A",
+        isError: false,
+        content: [{ type: "text", text: "real A" }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "B",
+        isError: false,
+        content: [{ type: "text", text: "real B" }],
+      },
+      { role: "assistant", content: [{ type: "toolCall", id: "B", name: "bash" }] },
+    ]);
+
+    expect(
+      out
+        .filter((m) => m.role === "toolResult")
+        .map((m) => [m.toolCallId, m.isError, m.content?.[0]?.text])
+    ).toEqual([
+      ["A", false, "real A"],
+      ["B", false, "real B"],
+    ]);
+  });
+
+  it("still drops a tool result that precedes every call and matches none", () => {
+    const out = sanitizeToolUseResultPairing<Msg>([
+      { role: "toolResult", toolCallId: "ghost", content: [{ type: "text", text: "orphan" }] },
+      { role: "user", content: [{ type: "text", text: "hi" }] },
+    ]);
+
+    expect(out).toEqual([{ role: "user", content: [{ type: "text", text: "hi" }] }]);
   });
 
   it("logs terminal tool_use removals distinctly from duplicate removals", () => {
