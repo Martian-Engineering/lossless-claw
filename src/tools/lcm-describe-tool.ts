@@ -317,10 +317,14 @@ export function createLcmDescribeTool(input: {
         lines.push("content");
         lines.push(s.content);
 
+        const text = lines.join("\n");
         return {
-          content: [{ type: "text", text: lines.join("\n") }],
+          content: [{ type: "text", text }],
           details: {
             ...compactDescribeDetails(result),
+            // Delegated Code Mode readers receive only details. Keep ordinary
+            // session metadata compact and mirror only the authorized result.
+            ...(conversationScope.delegated ? { text } : {}),
             manifest: {
               tokenCap: resolvedTokenCap,
               budgetSource:
