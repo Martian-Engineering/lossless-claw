@@ -317,14 +317,10 @@ export function createLcmDescribeTool(input: {
         lines.push("content");
         lines.push(s.content);
 
-        const text = lines.join("\n");
         return {
-          content: [{ type: "text", text }],
+          content: [{ type: "text", text: lines.join("\n") }],
           details: {
             ...compactDescribeDetails(result),
-            // Delegated Code Mode readers receive only details. Keep ordinary
-            // session metadata compact and mirror only the authorized result.
-            ...(conversationScope.delegated ? { text } : {}),
             manifest: {
               tokenCap: resolvedTokenCap,
               budgetSource:
@@ -335,6 +331,9 @@ export function createLcmDescribeTool(input: {
                     : "config_default",
               nodes: manifestNodes,
             },
+            // Delegated Code Mode readers only receive details. Include the
+            // evidence without repeating the manifest as formatted text.
+            ...(conversationScope.delegated ? { text: s.content } : {}),
           },
         };
       }

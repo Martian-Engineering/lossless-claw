@@ -867,8 +867,10 @@ describe("LCM tools session scoping", () => {
       id: hit.summaryId,
       conversationId: 42,
     });
-    expect(detail.details).toMatchObject({ text: expect.stringContaining(summaryContent) });
-    expect(detail.details).toHaveProperty("text", (detail.content[0] as { text: string }).text);
+    expect(detail.details).toMatchObject({
+      text: summaryContent,
+      manifest: { tokenCap: 120, nodes: [{ summaryId }] },
+    });
     expect(detail.details).not.toHaveProperty("summary.subtree");
     expect(detail.details).not.toHaveProperty("summary.content");
   });

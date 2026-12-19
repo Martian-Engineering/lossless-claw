@@ -101,7 +101,7 @@ Look up metadata and content for a specific summary or stored file.
 - Source message IDs (for leaf summaries)
 - File IDs referenced in the summary
 
-For delegated readers, `details.text` also carries the rendered summary so Code Mode can read the evidence behind a search hit. Direct sessions receive the summary in `content` and compact metadata in `details`.
+For delegated readers, `details.text` carries the summary body without repeating the manifest so Code Mode can read the evidence behind a search hit. Direct sessions receive the summary in `content` and compact metadata in `details`.
 
 **Returns for files:**
 - File content, capped by `expandFileMaxBytes`
