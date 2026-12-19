@@ -748,8 +748,8 @@ describe("LCM tools session scoping", () => {
   it("supports grep-to-describe recovery for compacted summary matches", async () => {
     const summaryId = "sum_crabpot_lcm_fact";
     const createdAt = new Date("2026-01-02T00:00:00.000Z");
-    const summaryContent =
-      "Release-gate summary preserved CRABPOT_LCM_FACT is blue-lantern-42 after rotate.";
+    const snippet = "Release-gate summary preserved CRABPOT_LCM_FACT is blue-lantern-42 after rotate.";
+    const summaryContent = `${snippet} Follow-up owner: Dana.`;
     const retrieval = {
       grep: vi.fn(async () => ({
         messages: [],
@@ -758,7 +758,7 @@ describe("LCM tools session scoping", () => {
             summaryId,
             conversationId: 42,
             kind: "leaf",
-            snippet: summaryContent,
+            snippet,
             createdAt,
           },
         ],
@@ -843,6 +843,49 @@ describe("LCM tools session scoping", () => {
     expect(describeText).toContain("manifest");
     expect(describeText).toContain("CRABPOT_LCM_FACT is blue-lantern-42");
     expect(JSON.stringify(describeResult.details)).not.toContain(summaryContent);
+
+    // Code Mode exposes only details. The delegated reader needs evidence
+    // beyond the grep snippet, without a second copy of the raw subtree.
+    const sessionKey = "agent:main:subagent:reader";
+    await createDelegatedExpansionGrant({
+      delegatedSessionKey: sessionKey,
+      issuerSessionId: "main",
+      allowedConversationIds: [42],
+      tokenCap: 120,
+    });
+    const child = { deps, lcm, sessionKey };
+    const hits = await createLcmGrepTool(child).execute("child-search", {
+      pattern: "CRABPOT_LCM_FACT",
+      scope: "summaries",
+      conversationId: 42,
+    });
+    const [hit] = (hits.details as {
+      summaries: { summaryId: string; snippet: string }[];
+    }).summaries;
+    expect(hit.snippet).not.toContain("Follow-up owner: Dana");
+    const childDescribe = createLcmDescribeTool(child);
+    const detail = await childDescribe.execute("child-read", {
+      id: hit.summaryId,
+      conversationId: 42,
+    });
+    expect(detail.details).toMatchObject({
+      text: summaryContent,
+      manifest: { tokenCap: 120, nodes: [{ summaryId }] },
+    });
+    expect(detail.details).not.toHaveProperty("summary.subtree");
+    expect(detail.details).not.toHaveProperty("summary.content");
+
+    // The body fits by itself, but adding it to the manifest exceeds 64 KiB.
+    const large = await retrieval.describe();
+    large.summary.content = "月".repeat(21_800);
+    retrieval.describe.mockResolvedValueOnce(large);
+    const fallback = await childDescribe.execute("child-large", {
+      id: hit.summaryId,
+      conversationId: 42,
+    });
+    const { text: _text, ...metadata } = detail.details as Record<string, unknown>;
+    expect(fallback.details).toEqual(metadata);
+    expect((fallback.content[0] as { text: string }).text).toContain(large.summary.content);
   });
 
   it("lcm_grep keeps isolated cron sessionKey scope on the active run", async () => {
