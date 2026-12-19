@@ -12,6 +12,10 @@ import { formatTimestamp } from "../compaction.js";
 import type { DescribeResult } from "../retrieval.js";
 import { extractLcmDescribeId } from "./lcm-describe-id.js";
 
+// OpenClaw 2026.9.2 defaults tools.codeMode.maxOutputBytes to 64 KiB.
+// The effective per-call limit is not exposed to native plugin tools.
+const DEFAULT_CODE_MODE_OUTPUT_BYTES = 64 * 1024;
+
 function formatDisplayTime(
   value: Date | string | number | null | undefined,
   timezone: string,
@@ -317,24 +321,33 @@ export function createLcmDescribeTool(input: {
         lines.push("content");
         lines.push(s.content);
 
+        const details = {
+          ...compactDescribeDetails(result),
+          manifest: {
+            tokenCap: resolvedTokenCap,
+            budgetSource:
+              requestedTokenCap != null
+                ? "request"
+                : typeof delegatedRemainingBudget === "number"
+                  ? "delegated_grant_remaining"
+                  : "config_default",
+            nodes: manifestNodes,
+          },
+          // Delegated Code Mode readers get only details. Avoid rendering the manifest twice.
+          ...(conversationScope.delegated ? { text: s.content } : {}),
+        };
+        // Keep the original metadata usable if adding the evidence would
+        // turn the entire structured result into a host truncation marker.
+        if (
+          details.text !== undefined &&
+          (details.text.length > DEFAULT_CODE_MODE_OUTPUT_BYTES ||
+            Buffer.byteLength(JSON.stringify(details)) > DEFAULT_CODE_MODE_OUTPUT_BYTES)
+        ) {
+          delete details.text;
+        }
         return {
           content: [{ type: "text", text: lines.join("\n") }],
-          details: {
-            ...compactDescribeDetails(result),
-            manifest: {
-              tokenCap: resolvedTokenCap,
-              budgetSource:
-                requestedTokenCap != null
-                  ? "request"
-                  : typeof delegatedRemainingBudget === "number"
-                    ? "delegated_grant_remaining"
-                    : "config_default",
-              nodes: manifestNodes,
-            },
-            // Delegated Code Mode readers only receive details. Include the
-            // evidence without repeating the manifest as formatted text.
-            ...(conversationScope.delegated ? { text: s.content } : {}),
-          },
+          details,
         };
       }
 

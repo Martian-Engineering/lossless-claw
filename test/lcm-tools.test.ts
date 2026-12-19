@@ -863,7 +863,8 @@ describe("LCM tools session scoping", () => {
       summaries: { summaryId: string; snippet: string }[];
     }).summaries;
     expect(hit.snippet).not.toContain("Follow-up owner: Dana");
-    const detail = await createLcmDescribeTool(child).execute("child-read", {
+    const childDescribe = createLcmDescribeTool(child);
+    const detail = await childDescribe.execute("child-read", {
       id: hit.summaryId,
       conversationId: 42,
     });
@@ -873,6 +874,18 @@ describe("LCM tools session scoping", () => {
     });
     expect(detail.details).not.toHaveProperty("summary.subtree");
     expect(detail.details).not.toHaveProperty("summary.content");
+
+    // The body fits by itself, but adding it to the manifest exceeds 64 KiB.
+    const large = await retrieval.describe();
+    large.summary.content = "月".repeat(21_800);
+    retrieval.describe.mockResolvedValueOnce(large);
+    const fallback = await childDescribe.execute("child-large", {
+      id: hit.summaryId,
+      conversationId: 42,
+    });
+    const { text: _text, ...metadata } = detail.details as Record<string, unknown>;
+    expect(fallback.details).toEqual(metadata);
+    expect((fallback.content[0] as { text: string }).text).toContain(large.summary.content);
   });
 
   it("lcm_grep keeps isolated cron sessionKey scope on the active run", async () => {
