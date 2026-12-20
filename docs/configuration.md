@@ -193,6 +193,7 @@ host policy.
   "replayFloodThresholdInternal": 32,
   "fallbackProviders": [],
   "proactiveThresholdCompactionMode": "deferred",
+  "proactiveMidTurnCompaction": false,
   "independentLogFile": {
     "enabled": true,
     "file": "/tmp/openclaw/lossless-claw-2026-05-19.log",
@@ -295,6 +296,7 @@ output.
 | `transcriptGcEnabled` | `boolean` | ignored | none | Retired 0.15 compatibility setting. Lossless accepts the key, ignores its value, and warns at startup. |
 | `autoRotateSessionFiles` | `object` | ignored | none | Retired 0.15 compatibility setting. Lossless accepts its former nested shape, ignores its values, and warns at startup. |
 | `enableSummaryThinking` | `boolean` | `true` | `LCM_ENABLE_SUMMARY_THINKING` | When true, requests low reasoning budget from the model during summarization calls. Set to false to disable reasoning and keep summarization output concise. |
+| `proactiveMidTurnCompaction` | boolean | `false` | — | Request compaction at settled tool boundaries on OpenClaw 2026.12.5+ when the projected prompt exceeds the threshold. |
 | `proactiveThresholdCompactionMode` | `"deferred" \| "inline"` | `"deferred"` | `LCM_PROACTIVE_THRESHOLD_COMPACTION_MODE` | Controls whether proactive threshold compaction is deferred into maintenance debt by default or run inline for legacy behavior. |
 | `independentLogFile.enabled` | `boolean` | `true` | `LCM_LOG_FILE_ENABLED` | Writes lossless-claw JSONL logs to an independent plugin-owned file in addition to OpenClaw's runtime logger. |
 | `independentLogFile.file` | `string` | `/tmp/openclaw/lossless-claw-YYYY-MM-DD.log` | `LCM_LOG_FILE` | Optional log path. A dated `lossless-claw-YYYY-MM-DD.log` path rolls over daily. |
@@ -509,6 +511,14 @@ Lossless-claw treats OpenClaw reset commands differently:
 This keeps long-term history available while still giving users a real clean-slate reset.
 
 ### Deferred proactive compaction
+
+OpenClaw 2026.12.5 introduced the optional tool-loop budget and compaction request API.
+Set `proactiveMidTurnCompaction` to `true` to compare the projected request size
+with `contextThreshold` times the context window after the response reserve.
+OpenClaw decides when tool calls have settled. A request may pause the turn for
+summarization and incur additional model calls. This option defaults to `false`.
+Older hosts and hosts without a tool-loop budget or transcript reader retain
+the existing turn-boundary behavior.
 
 `proactiveThresholdCompactionMode` defaults to `deferred`.
 

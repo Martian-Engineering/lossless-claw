@@ -106,7 +106,8 @@
         "maxSweepIterations",
         "sweepDeadlineMs",
         "compactUntilUnderDeadlineMs",
-        "proactiveThresholdCompactionMode"
+        "proactiveThresholdCompactionMode",
+        "proactiveMidTurnCompaction"
       ]
     },
     {
@@ -465,6 +466,10 @@
     "enableSummaryThinking": {
       "label": "Enable Summary Thinking",
       "help": "Request low reasoning budget from the model during summarization calls"
+    },
+    "proactiveMidTurnCompaction": {
+      "label": "Proactive Mid-Turn Compaction",
+      "help": "Ask OpenClaw 2026.12.5+ to compact at a safe tool boundary above the configured context threshold"
     },
     "proactiveThresholdCompactionMode": {
       "label": "Proactive Threshold Compaction Mode",
@@ -869,6 +874,10 @@
       "enableSummaryThinking": {
         "type": "boolean",
         "default": true
+      },
+      "proactiveMidTurnCompaction": {
+        "type": "boolean",
+        "default": false
       },
       "proactiveThresholdCompactionMode": {
         "type": "string",
