@@ -168,3 +168,22 @@ export function extractRuntimePromptTokenCount(runtimeContext?: Record<string, u
 export function estimateAgentMessageTokens(messages: AgentMessage[]): number {
   return estimateSerializedMessagesTokens(messages);
 }
+
+/** Only the terminal response measures the current prompt. Earlier tool calls
+ * may predate a context rewrite and must never be accumulated or replayed. */
+export function terminalPromptTokens(messages: AgentMessage[]): number | undefined {
+  const last = asRecord(messages.at(-1));
+  if (last?.role !== "assistant" || last.stopReason === "error" || last.stopReason === "aborted") {
+    return undefined;
+  }
+  const usage = asRecord(last.usage);
+  if (!usage) return undefined;
+  const report = asRecord(usage.usageReport);
+  if (report && report.state !== "available") return undefined;
+  const context = asRecord(usage.contextUsage);
+  if (context && context.state !== "available") return undefined;
+  const count = context
+    ? normalizeNonNegativeInteger(context.promptTokens)
+    : sumPromptTokensFromUsageRecord(usage);
+  return count && Number.isSafeInteger(count) ? count : undefined;
+}
