@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   estimateSerializedMessageTokens,
   estimateSerializedMessagesTokens,
@@ -406,6 +406,96 @@ describe("estimateSerializedMessageTokens", () => {
     const message = { role: "user", content: "hello world" };
     const single = estimateSerializedMessageTokens(message);
     expect(estimateSerializedMessagesTokens([message, message])).toBe(single * 2);
+  });
+});
+
+describe("serialized estimate memoization", () => {
+  it("reuses estimates when equal messages are rebuilt as new objects", () => {
+    const message = {
+      role: "user",
+      content: [{ type: "text", text: "rebuilt message payload ".repeat(200) }],
+    };
+    const first = estimateSerializedMessageTokens(message);
+    const rebuilt = {
+      role: message.role,
+      content: message.content.map((part) => ({ ...part })),
+    };
+
+    const stringify = vi.spyOn(JSON, "stringify");
+    const second = estimateSerializedMessageTokens(rebuilt);
+    const stringifyCalls = stringify.mock.calls.length;
+    stringify.mockRestore();
+
+    expect(second).toBe(first);
+    expect(stringifyCalls).toBe(0);
+  });
+
+  it("re-measures a message after an in-place content change", () => {
+    const message = { role: "user", content: "short" };
+    const before = estimateSerializedMessageTokens(message);
+
+    message.content = "much longer content ".repeat(1_000);
+    const after = estimateSerializedMessageTokens(message);
+
+    expect(after).toBeGreaterThan(before * 10);
+    expect(after).toBe(estimateTokens(JSON.stringify(message)));
+  });
+
+  it("keys tool-result estimates on content blocks, not just role and length", () => {
+    const make = (content: string) => ({
+      role: "toolResult",
+      toolName: "exec",
+      content: [{ type: "toolResult", content, text: "same suffix" }],
+    });
+    const short = estimateSerializedMessageTokens(make("short"));
+    const long = estimateSerializedMessageTokens(make("long payload ".repeat(4_000)));
+
+    expect(long).toBeGreaterThan(short + 5_000);
+  });
+
+  it("shares cache entries for messages differing only in host-only metadata", () => {
+    const visible = { role: "user", content: "projected user input ".repeat(200) };
+    const recorded = {
+      ...visible,
+      __openclaw: {
+        modelPromptProjection: { version: 1, text: visible.content },
+        upstreamUserText: "private".repeat(2_000),
+      },
+    };
+    expect(estimateSerializedMessageTokens(visible)).toBe(
+      estimateSerializedMessageTokens(recorded),
+    );
+
+    const stringify = vi.spyOn(JSON, "stringify");
+    estimateSerializedMessageTokens(recorded);
+    const stringifyCalls = stringify.mock.calls.length;
+    stringify.mockRestore();
+
+    expect(stringifyCalls).toBe(0);
+  });
+
+  it("bounds the memoization cache with LRU eviction", () => {
+    const message = (id: number) => ({ role: "user", content: `lru-cache-test-${id}` });
+    for (let id = 0; id < 8_000; id += 1) {
+      estimateSerializedMessageTokens(message(id));
+    }
+    // Re-touch the oldest entry so it becomes most-recently used.
+    estimateSerializedMessageTokens(message(0));
+    // One more unique entry evicts the least-recently-used entry (id 1).
+    estimateSerializedMessageTokens(message(8_000));
+
+    const hitSpy = vi.spyOn(JSON, "stringify");
+    estimateSerializedMessageTokens(message(0));
+    const hitStringifyCalls = hitSpy.mock.calls.length;
+    hitSpy.mockRestore();
+
+    const missSpy = vi.spyOn(JSON, "stringify");
+    estimateSerializedMessageTokens(message(1));
+    const missStringifyCalls = missSpy.mock.calls.length;
+    missSpy.mockRestore();
+
+    expect(hitStringifyCalls).toBe(0);
+    expect(missStringifyCalls).toBeGreaterThan(0);
   });
 });
 
