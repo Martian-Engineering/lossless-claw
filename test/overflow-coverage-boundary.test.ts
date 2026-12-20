@@ -97,7 +97,7 @@ function commitParams(host: FakeTranscriptHost) {
   };
 }
 
-function setup() {
+function setup(overrides: Partial<typeof config> & { proactiveMidTurnCompaction?: boolean } = {}) {
   const host = new FakeTranscriptHost(sessionId);
   const complete = vi.fn(async () => ({
     content: [{ type: "text", text: "Completed reads found deployment evidence; see linked raw messages." }],
@@ -111,7 +111,7 @@ function setup() {
       readVisibleSessionTranscriptMessageEntries: vi.fn(host.readVisibleEntries),
       log: { info: vi.fn(), debug: vi.fn(), warn, error: vi.fn() },
     },
-    config,
+    { ...config, ...overrides },
   );
   return { host, engine, db, complete, warn };
 }
@@ -152,6 +152,52 @@ function storableIds(host: FakeTranscriptHost): string[] {
 function refusals(warn: ReturnType<typeof vi.fn>): string[] {
   return warn.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("overflow coverage refused"));
 }
+
+it("compacts a settled tool loop even when stored history fits the full host window", async () => {
+  const { host, engine, db, complete } = setup({
+    proactiveMidTurnCompaction: true, maxAssemblyTokenBudget: 100_000,
+  });
+  appendToolTurn(host, "Inspect the files", 12, "soft");
+  const result = await engine.compact({
+    sessionId, sessionKey, sessionTarget, sessionFile: "", runtimeSettings,
+    tokenBudget: 100_000, force: true, reason: "budget", compactionTarget: "budget",
+  });
+  expect(result.compacted).toBe(true);
+  expect(complete).toHaveBeenCalled();
+  expect(storedRows(db).map(row => row.entryId)).toEqual(storableIds(host));
+  // Replaying the provider conversation can remove punctuation from call ids.
+  const messages = host.visibleMessages().map(event => event.message).map(message =>
+    message.role === "toolResult"
+      ? { ...message, toolCallId: message.toolCallId?.replaceAll("_", "") }
+      : message,
+  );
+  const original = structuredClone(messages);
+  const retry = await engine.assemble({
+    sessionId, sessionKey, messages, runtimeSettings,
+    budget: { contextWindowTokens: 100_000, reserveTokens: 0, promptTokens: 80_000,
+      source: "provider_context_usage", compactionDeclined: true },
+  });
+  expect(retry.requestCompaction).toBeUndefined();
+  expect(retry.messages).toHaveLength(messages.length);
+  expect(messages).toEqual(original);
+  expect(JSON.stringify(retry.messages)).toContain("Completed reads found deployment evidence");
+  for (const [index, message] of messages.entries()) {
+    const projected = retry.messages[index]!;
+    if (message.role === "toolResult") {
+      expect({ ...projected, content: message.content }).toEqual(message);
+    } else {
+      expect(projected).toEqual(message);
+    }
+  }
+  expect(retry.messages.at(-1)).toEqual(messages.at(-1));
+  const edited = { ...messages[2]!, content: [{ type: "text", text: "Updated tool output" }] };
+  const changed = await engine.assemble({
+    sessionId, sessionKey, messages: [edited], runtimeSettings,
+    budget: { contextWindowTokens: 100_000, reserveTokens: 0, promptTokens: 1_000,
+      source: "provider_context_usage", compactionDeclined: false },
+  });
+  expect(changed.messages).toEqual([edited]);
+});
 
 describe("forced overflow recovery at the current-turn boundary (#1381)", () => {
   for (const warm of [false, true])

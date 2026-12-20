@@ -1,3 +1,4 @@
+import { collectToolLoopProjection, projectToolLoop, type ToolLoopProjection } from "./tool-loop-projection.js";
 import { getFileBackedDatabasePath } from "./db/connection.js";
 import { resolveBundledSearchWorkerUrl, SearchWorkerClient } from "./search/search-worker-client.js";
 import { createHash } from "node:crypto";
@@ -502,6 +503,7 @@ export class LcmContextEngine implements ContextEngine {
   private pendingSummaryPreparationDrains = new Set<string>();
   // Bounded live-window heads per conversation, so live fallbacks keep the
   // provider prompt prefix stable across tool-loop requests.
+  private readonly toolLoopProjections = new Map<string, ToolLoopProjection>();
   private liveWindows = new Map<number, LiveWindowState>();
   // Data-only requests. The host's background maintain() call owns execution;
   // never capture a foreground async scope or call-bound LLM capability here.
@@ -588,12 +590,15 @@ export class LcmContextEngine implements ContextEngine {
         "runtimeContext",
         "runtimeSettings",
         "onProgress",
+        "budget",
       ],
       transcriptSemantics: {
         currentTurnFence: "before-current-turn-entry-v1",
         turnAdvancementIdempotency: "atomic-idempotent-v1",
       },
       ownsCompaction: migrationOk,
+      ...(migrationOk && this.config.proactiveMidTurnCompaction && this.deps.readVisibleSessionTranscriptMessageEntries
+        ? { activeTurnProjection: "tool-results" as const } : {}),
       turnMaintenanceMode: "background",
       hostRequirements: {
         "agent-run":
@@ -2583,7 +2588,15 @@ export class LcmContextEngine implements ContextEngine {
       };
     }
 
-    const convergenceTargetTokens = hostObservedStoredTargetTokens ?? targetTokens;
+    // A soft tool-boundary request gets the full window back from the
+    // host, often without a measured count. Leave proportional headroom
+    // even when image-heavy history looks small in stored units.
+    const softToolBoundary = this.config.proactiveMidTurnCompaction &&
+      params.allowCurrentTurnCompaction && forcedBudgetRecovery &&
+      (params.reason === "budget" || params.runtimeContext?.trigger === "budget");
+    const convergenceTargetTokens = softToolBoundary
+      ? Math.min(targetTokens, Math.max(1, Math.floor(decisionStoredTokens * resolvedContextThreshold.contextThreshold)))
+      : hostObservedStoredTargetTokens ?? targetTokens;
 
     // When forced (overflow recovery) and the caller did not supply an
     // observed token count, assume we are at least at the token budget so
@@ -4166,6 +4179,7 @@ export class LcmContextEngine implements ContextEngine {
     assertValidTurnAdvancement(params);
     const sessionId = params.admission.sessionId;
     const sessionKey = params.admission.sessionKey;
+    this.toolLoopProjections.delete(sessionId);
     if (
       this.shouldIgnoreSession({ sessionId, sessionKey }) ||
       this.isStatelessSession(sessionKey)
@@ -4477,7 +4491,34 @@ export class LcmContextEngine implements ContextEngine {
     return identities;
   }
 
-  async assemble(params: {
+  async assemble(params: Parameters<ContextEngine["assemble"]>[0]): Promise<AssembleResult> {
+    const { budget } = params;
+    if (!budget || !this.info.activeTurnProjection) return this.assembleHistory(params);
+    // The host supplies the already assembled prefix plus the active turn.
+    // Reassembling the latter from storage would break the host's pairing fence.
+    const excluded = this.shouldIgnoreSession(params) || this.isStatelessSession(params.sessionKey);
+    const messages = excluded ? params.messages
+      : projectToolLoop(params.messages, this.toolLoopProjections.get(params.sessionId));
+    const result = { messages, estimatedTokens: estimateAgentMessageTokens(messages) };
+    if (excluded || budget.compactionDeclined) return result;
+    const { contextWindowTokens, reserveTokens, promptTokens } = budget;
+    if (![contextWindowTokens, reserveTokens, promptTokens].every(Number.isSafeInteger) ||
+        reserveTokens < 0 || contextWindowTokens <= reserveTokens || promptTokens <= 0) {
+      return result;
+    }
+    // tokenBudget is the history slice left after pending tool results.
+    // Compare the entire projected request with the entire prompt allowance.
+    const allowance = contextWindowTokens - reserveTokens;
+    const { contextThreshold } = this.contextThresholdResolver.resolve({
+      sessionKey: params.sessionKey,
+      runtime: readRuntimeModelContext(asRecord(params.runtimeContext), { model: params.model }),
+    });
+    return promptTokens > Math.floor(allowance * contextThreshold)
+      ? { ...result, requestCompaction: true }
+      : result;
+  }
+
+  private async assembleHistory(params: {
     sessionId: string;
     sessionKey?: string;
     messages: AgentMessage[];
@@ -5040,7 +5081,7 @@ export class LcmContextEngine implements ContextEngine {
   }
 
   /** Reconcile the complete recovery snapshot while the caller owns the session queue. */
-  private async reconcileOverflowTranscript(target: SessionTranscriptReadTarget): Promise<string | undefined> {
+  private async reconcileOverflowTranscript(target: SessionTranscriptReadTarget, turn?: VisibleSessionTranscriptMessageEntry[]): Promise<string | undefined> {
     const read = this.deps.readVisibleSessionTranscriptMessageEntries;
     if (!read) return "visible transcript projection unavailable";
     const entries = await read(target);
@@ -5074,6 +5115,9 @@ export class LcmContextEngine implements ContextEngine {
     });
     if (synced.outcome.status !== "synced") {
       throw new Error(`overflow transcript sync ${synced.outcome.status}${synced.outcome.detail ? `: ${synced.outcome.detail}` : ""}`);
+    }
+    if (turn) {
+      for (let i = latestUserIndex; i < entries.length; i++) turn.push(entries[i]!);
     }
     return this.conversationStore.withTransaction(() =>
       this.verifyOverflowTurnCoverage(synced.conversationId, entries, latestUserIndex),
@@ -5200,9 +5244,12 @@ export class LcmContextEngine implements ContextEngine {
       async () => {
         const authoritativeRecovery = recoveryTarget !== undefined &&
           this.deps.readVisibleSessionTranscriptMessageEntries !== undefined;
+        const turn: VisibleSessionTranscriptMessageEntry[] | undefined =
+          this.info.activeTurnProjection && (params.reason === "budget" || params.runtimeContext?.trigger === "budget")
+            ? [] : undefined;
         if (authoritativeRecovery) {
           try {
-            const reason = await this.reconcileOverflowTranscript(recoveryTarget);
+            const reason = await this.reconcileOverflowTranscript(recoveryTarget, turn);
             if (reason) return { ok: false, compacted: false, reason };
           } catch (error) {
             return { ok: false, compacted: false, reason: `overflow transcript unavailable: ${describeLogError(error)}` };
@@ -5251,6 +5298,17 @@ export class LcmContextEngine implements ContextEngine {
         const result: CompactResult & { pending?: boolean } = authoritativeRecovery
           ? await this.executeCompactionCore(execution)
           : await this.executePendingCompactionCore(execution);
+        if (turn && result.compacted) {
+          const projection = await collectToolLoopProjection(
+            turn, conversation.conversationId, this.conversationStore, this.summaryStore,
+          );
+          // A run can abort before commitTurn. Bound the outstanding projections.
+          if (this.toolLoopProjections.size >= 64) {
+            const oldest = this.toolLoopProjections.keys().next().value;
+            if (oldest !== undefined) this.toolLoopProjections.delete(oldest);
+          }
+          this.toolLoopProjections.set(params.sessionId, projection);
+        }
         await this.finishCompactionDebt({
           conversationId: conversation.conversationId,
           sessionId: params.sessionId,

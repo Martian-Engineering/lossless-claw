@@ -365,6 +365,16 @@ Env override:
 
 - `LCM_ENABLE_SUMMARY_THINKING`
 
+### `proactiveMidTurnCompaction`
+
+OpenClaw 2026.12.5 introduced the optional tool-loop budget and compaction request API.
+Set `proactiveMidTurnCompaction` to `true` to compare the projected request size
+with `contextThreshold` times the context window after the response reserve.
+OpenClaw decides when tool calls have settled. A request may pause the turn for
+summarization and incur additional model calls. This option defaults to `false`.
+Older hosts and hosts without a tool-loop budget or transcript reader retain
+the existing turn-boundary behavior.
+
 ### `proactiveThresholdCompactionMode`
 
 Controls whether proactive threshold compaction is deferred into maintenance debt or kept inline for legacy behavior.
