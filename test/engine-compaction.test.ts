@@ -2228,6 +2228,17 @@ describe("safe-watermark threshold sweep verdict (fixed runtime framing)", () =>
     return { result, compactFullSweepSpy, compactUntilUnderSpy };
   };
 
+  it("scales a host-only threshold crossing into stored units", async () => {
+    const { result, compactFullSweepSpy } = await createThresholdSweepFixture({
+      stored: 40_000, observed: 80_000, tokensAfter: 30_000,
+      runtimeSettings: buildRuntimeSettings("openclaw-embedded"),
+    });
+    expect(compactFullSweepSpy).toHaveBeenCalledWith(expect.objectContaining({
+      force: true, stopAtTokens: 32_414,
+    }));
+    expect(result.ok).toBe(true);
+  });
+
   it("clears a threshold sweep that misses the ideal target but keeps the projected prompt within budget", async () => {
     const { result, compactUntilUnderSpy } = await createThresholdSweepFixture({
       tokensAfter: 77_794,
