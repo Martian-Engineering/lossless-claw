@@ -166,6 +166,7 @@ export function createLcmGrepTool(input: {
     description:
       "Search compacted conversation history or externalized file contents using regex or full-text search. " +
       "Searches across messages, summaries, and/or a bounded prefix of large files stored by LCM. " +
+      "Full-text message searches also match the sender's display name or username when available. " +
       "Use this to find specific content that may have been compacted away from " +
       "active context, or to search within the first 512000 bytes of externalized files " +
       "(scope='files') when a previous lcm_describe result was truncated. " +
@@ -298,7 +299,8 @@ export function createLcmGrepTool(input: {
         lines.push("");
         for (const msg of result.messages) {
           const snippet = truncateSnippet(msg.snippet);
-          const line = `- [conv=${msg.conversationId} msg#${msg.messageId}] (${msg.role}, ${formatDisplayTime(msg.createdAt, timezone)}): ${snippet}`;
+          const sender = msg.senderName ? `: ${truncateSnippet(msg.senderName.replace(/\s+/g, " "))}` : "";
+          const line = `- [conv=${msg.conversationId} msg#${msg.messageId}] (${msg.role}${sender}, ${formatDisplayTime(msg.createdAt, timezone)}): ${snippet}`;
           if (currentChars + line.length > MAX_RESULT_CHARS) {
             lines.push("*(truncated — more results available)*");
             break;
@@ -369,6 +371,7 @@ export function createLcmGrepTool(input: {
             conversationId: msg.conversationId,
             messageId: msg.messageId,
             role: msg.role,
+            ...(msg.senderName ? { senderName: msg.senderName } : {}),
             createdAt: msg.createdAt.toISOString(),
             snippet: truncateSnippet(msg.snippet),
           })),
