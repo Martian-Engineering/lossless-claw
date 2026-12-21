@@ -51,6 +51,8 @@ Use `mode: "full_text"` for keyword or topical recall. Full-text queries are not
 
 Searches run on a worker thread with a separate read-only SQLite connection, so a slow search never blocks the Gateway. `full_text` searches use the FTS5 indexes. Regex searches, and the substring fallback used for CJK queries or when FTS5 is unavailable, read message content newest-first with a fixed budget: regex searches examine at most 10,000 rows in scope, the substring fallback at most 100,000 rows, and each stops after 10 seconds. When a search hits its budget before checking every row in scope, the result says **Scan limit** and `details.scanLimited` is `true`. Older matches may exist, so narrow the search with `conversationId`, `since` or `before`, or use `full_text` mode.
 
+In `full_text` mode a message can match the sender's display name (or username if the name is missing), the message text, or both. A name can also appear in someone else's message. Check `details.messages[].senderName` to see who wrote each hit. Snippets and regex matching use only the message body.
+
 **Returns:** Array of matches with:
 - `id` — Message, summary, or file ID
 - `type` — `"message"`, `"summary"`, or `"file"`
