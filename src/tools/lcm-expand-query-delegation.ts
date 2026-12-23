@@ -315,6 +315,14 @@ function parseDelegatedExpandQueryReply(
   };
 }
 
+// Read the answer text already written when maxTokens cut the reply's JSON short.
+function readCutOffAnswer(reply: string): string {
+  // Only whole escapes match, so one split by the cut is dropped and the rest still parses.
+  const body = /^\s*(?:```(?:json)?\s*)?\{\s*"answer"\s*:\s*"((?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*)/.exec(reply)?.[1] ?? "";
+  // The cut can also split a surrogate pair.
+  return (JSON.parse(`"${body}"`) as string).replace(/[\ud800-\udbff]$/, "").trim();
+}
+
 // Bound the caller even if a host RPC or completion ignores its timeout hint.
 async function beforeDeadline<T>(work: () => Promise<T>, deadlineMs: number): Promise<T> {
   const remaining = remainingDeadlineMs(deadlineMs, performance.now());
@@ -375,7 +383,14 @@ async function synthesizeRetrievedEvidence(
     if (result.error) throw new Error(formatExpansionFailure(result.error));
     const text = result.content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
     const parsed = parseDelegatedExpandQueryReply(text, params.bucket.summaryIds.length);
-    if (!parsed.ok) throw new Error(parsed.error);
+    if (!parsed.ok) {
+      const partial = result.stopReason === "length" ? readCutOffAnswer(text) : "";
+      if (!partial) throw new Error(parsed.error);
+      return {
+        answer: `${partial} [partial answer: output limit reached (maxTokens=${params.maxTokens}); citations omitted]`,
+        citedIds: [], expandedSummaryCount: params.bucket.summaryIds.length, totalSourceTokens: sourceTokens, truncated: true,
+      };
+    }
     if (parsed.value.citedIds.some((id) => !params.bucket.summaryIds.includes(id))) {
       throw new Error("Synthesized recall cited a summary outside the selected conversation bucket.");
     }

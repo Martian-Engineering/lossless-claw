@@ -101,6 +101,32 @@ describe("delegated query convergence", () => {
     expect(await f.run()).toMatchObject({ status: "failed", phase: "synthesize", code: "DELEGATED_EXPANSION_SYNTHESIS_FAILED" });
   });
 
+  it.each([
+    ["mid-answer", '{\n  "answer": "Line one.\\nCode \\"ORBIT\\"', 'Line one.\nCode "ORBIT"'],
+    ["after the answer", '```json\n{"answer": "ORBIT.", "citedIds": ["sum_', "ORBIT."],
+    ["inside an escape", '{"answer": "ORBIT \\u4e', "ORBIT"],
+    ["inside a surrogate pair", '{"answer": "ORBIT \\ud83d\\ude', "ORBIT"],
+  ])("keeps the answer written so far when the output limit cuts the synthesis %s", async (_cut, text, answer) => {
+    const f = fixture();
+    const content = [{ type: "text", text }];
+    f.complete.mockResolvedValue({ content, stopReason: "length" } as never);
+    expect(await f.run()).toMatchObject({ status: "success", reply: {
+      answer: `${answer} [partial answer: output limit reached (maxTokens=2000); citations omitted]`,
+      citedIds: [], expandedSummaryCount: 1, totalSourceTokens: 3916, truncated: true,
+    } });
+    // Without the host's truncation signal the same text is a malformed reply.
+    f.complete.mockResolvedValue({ content });
+    expect(await f.run()).toMatchObject({ status: "failed", code: "DELEGATED_EXPANSION_SYNTHESIS_FAILED" });
+  });
+
+  it("still fails a truncated synthesis reply without answer text", async () => {
+    const f = fixture();
+    for (const text of ["", "The recovery code", '{"answer": "', '{"answer": "  ']) {
+      f.complete.mockResolvedValue({ content: [{ type: "text", text }], stopReason: "length" } as never);
+      expect(await f.run()).toMatchObject({ status: "failed", code: "DELEGATED_EXPANSION_SYNTHESIS_FAILED" });
+    }
+  });
+
   it("does not synthesize when owned child cleanup fails", async () => {
     const f = fixture();
     const original = f.callGateway.getMockImplementation()!;

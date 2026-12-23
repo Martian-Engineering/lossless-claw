@@ -150,7 +150,7 @@ Successful single-conversation results keep the response shape above. When deleg
 
 Navigation is also bounded independently of the source-token grant: 24 model-issued tool calls (a Code Mode invocation counts once), three consecutive empty/repeated/error results, or the retrieval time budget end navigation. Up to 30 seconds (at most one quarter of the remaining work budget) is reserved for an answer. The plugin waits for its owned navigator to be deleted before making one tool-free `runtime.llm.complete` call from the retained evidence; this call shares the original work deadline and never retries through another model on a policy rejection. It requires the expansion model to be allowed by the plugin's `llm` policy as well as its `subagent` policy. `enableSummaryThinking: false` also disables thinking for this bounded answer pass.
 
-Answers produced after navigation is stopped are always marked `truncated: true`; missing evidence is reported explicitly. If cleanup fails, synthesis does not start. Empty source-token results do not consume grant tokens, so a token cap alone is not a navigation stopping rule.
+Answers produced after navigation is stopped are always marked `truncated: true`; missing evidence is reported explicitly. If the host reports that the output limit cut this answer short, the text already written is returned with a partial-answer note and no citations. If cleanup fails, synthesis does not start. Empty source-token results do not consume grant tokens, so a token cap alone is not a navigation stopping rule.
 
 **Examples:**
 
