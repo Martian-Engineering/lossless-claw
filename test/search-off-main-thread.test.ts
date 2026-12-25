@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -127,6 +127,32 @@ describe("SearchWorkerClient", () => {
     } finally {
       await client.close();
     }
+  });
+
+  it("searches large files on the worker, never on the main thread", async () => {
+    const { db, dbPath, fts5Available, conversationId } = await seedDatabase(1);
+    const largeFilesDir = realpathSync(makeTempDir("lossless-claw-search-files-"));
+    const storageUri = join(largeFilesDir, "file_0123456789abcdef.txt");
+    writeFileSync(storageUri, "first foo, second foo\nlast foo\n", "utf8");
+    const inProcess = new SummaryStore(db, { fts5Available });
+    await inProcess.insertLargeFile({
+      fileId: "file_0123456789abcdef",
+      conversationId,
+      mimeType: "text/plain",
+      storageUri,
+    });
+    const client = new SearchWorkerClient({ workerUrl, databasePath: dbPath, fts5Available });
+    const offThread = new SummaryStore(db, { fts5Available });
+    offThread.setSearchExecutor(client);
+    const input = { query: ".*?foo", mode: "regex" as const, conversationId, largeFilesDir };
+    try {
+      const results = await offThread.searchLargeFiles(input);
+      expect(results.map((result) => result.matchedText)).toEqual(["first foo", ", second foo", "last foo"]);
+      expect(results).toEqual(await inProcess.searchLargeFiles(input));
+    } finally {
+      await client.close();
+    }
+    await expect(offThread.searchLargeFiles(input)).rejects.toThrow(/worker closed/);
   });
 
   it("rejects a search that exceeds its timeout instead of waiting on the worker", async () => {
