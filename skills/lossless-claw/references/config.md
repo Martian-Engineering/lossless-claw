@@ -382,6 +382,12 @@ summary are eligible for replacement in the model's prompt. The original
 transcript and call/result order are preserved. Hosts without a tool-loop
 budget or transcript reader retain the existing turn-boundary behavior.
 
+When OpenClaw supplies `runtimeContext.requestFromEntryId` during recovery,
+Lossless Claw uses that user entry as the start of the request, even if a
+notification appeared later. If the ID does not identify a user entry in the
+visible transcript, recovery stops rather than guessing. Hosts that omit the
+field keep the existing notification-based behavior. No upgrade is required.
+
 ### `proactiveThresholdCompactionMode`
 
 Controls whether proactive threshold compaction is deferred into maintenance debt or kept inline for legacy behavior.
