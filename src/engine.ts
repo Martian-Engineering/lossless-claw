@@ -1,4 +1,4 @@
-import { collectToolLoopProjection, projectToolLoop, type ToolLoopProjection } from "./tool-loop-projection.js";
+import { collectToolLoopProjection, projectionStart, projectToolLoop, type ToolLoopProjection } from "./tool-loop-projection.js";
 import { getFileBackedDatabasePath } from "./db/connection.js";
 import { resolveBundledSearchWorkerUrl, SearchWorkerClient } from "./search/search-worker-client.js";
 import { createHash } from "node:crypto";
@@ -733,6 +733,7 @@ export class LcmContextEngine implements ContextEngine {
     );
 
     const compactionConfig: CompactionConfig = {
+      proactiveMidTurnCompaction: this.info.activeTurnProjection === "tool-results",
       contextThreshold: this.config.contextThreshold,
       freshTailCount: this.config.freshTailCount,
       freshTailMaxTokens: this.config.freshTailMaxTokens,
@@ -5117,7 +5118,8 @@ export class LcmContextEngine implements ContextEngine {
       throw new Error(`overflow transcript sync ${synced.outcome.status}${synced.outcome.detail ? `: ${synced.outcome.detail}` : ""}`);
     }
     if (turn) {
-      for (let i = latestUserIndex; i < entries.length; i++) turn.push(entries[i]!);
+      const start = projectionStart(entries, latestUserIndex);
+      for (let i = start; i < entries.length; i++) turn.push(entries[i]!);
     }
     return this.conversationStore.withTransaction(() =>
       this.verifyOverflowTurnCoverage(synced.conversationId, entries, latestUserIndex),
@@ -5245,8 +5247,7 @@ export class LcmContextEngine implements ContextEngine {
         const authoritativeRecovery = recoveryTarget !== undefined &&
           this.deps.readVisibleSessionTranscriptMessageEntries !== undefined;
         const turn: VisibleSessionTranscriptMessageEntry[] | undefined =
-          this.info.activeTurnProjection && (params.reason === "budget" || params.runtimeContext?.trigger === "budget")
-            ? [] : undefined;
+          this.info.activeTurnProjection && authoritativeRecovery ? [] : undefined;
         if (authoritativeRecovery) {
           try {
             const reason = await this.reconcileOverflowTranscript(recoveryTarget, turn);

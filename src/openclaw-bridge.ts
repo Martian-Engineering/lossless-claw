@@ -233,6 +233,7 @@ export type PluginSessionActionResult =
 
 export type AgentMessage = {
   role: string;
+  provenance?: { kind?: string };
   content?: any;
   /** Optional host-owned envelope. Field values remain untrusted model input. */
   __openclaw?: {

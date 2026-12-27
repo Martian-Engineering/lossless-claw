@@ -7,6 +7,7 @@
  * while still refusing entries that are genuinely missing, lagging, or out of
  * order.
  */
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DatabaseSync } from "node:sqlite";
 import type { AgentMessage } from "../src/openclaw-bridge.js";
@@ -58,6 +59,10 @@ function overflowError(): AgentMessage {
 
 function appendToolTurn(host: FakeTranscriptHost, prompt: string, pairs: number, tag: string): void {
   host.append({ role: "user", content: prompt } as AgentMessage);
+  appendToolPairs(host, pairs, tag);
+}
+
+function appendToolPairs(host: FakeTranscriptHost, pairs: number, tag: string): void {
   for (let index = 0; index < pairs; index++) {
     host.append({
       role: "assistant",
@@ -197,6 +202,107 @@ it("compacts a settled tool loop even when stored history fits the full host win
       source: "provider_context_usage", compactionDeclined: false },
   });
   expect(changed.messages).toEqual([edited]);
+});
+
+describe("active tool results during recovery", () => {
+  function retry(engine: LcmContextEngine, host: FakeTranscriptHost) {
+    return engine.assemble({
+      sessionId, sessionKey, runtimeSettings,
+      messages: host.visibleMessages().map(({ message }) => message),
+      budget: {
+        contextWindowTokens: 8_000, reserveTokens: 500, promptTokens: 8_100,
+        source: "transcript_estimate", compactionDeclined: true,
+      },
+    });
+  }
+
+  function compact(engine: LcmContextEngine, reason: "budget" | "overflow") {
+    return engine.compact({
+      sessionId, sessionKey, sessionTarget, sessionFile: "", runtimeSettings,
+      tokenBudget: 8_000, force: true, reason, compactionTarget: "budget",
+    });
+  }
+
+  it.each(["budget", "overflow"] as const)("keeps covered results across a notification and %s recovery", async (reason) => {
+    const { host, engine, db } = setup({ proactiveMidTurnCompaction: true });
+    appendToolTurn(host, "Inspect the files and images.", 12, "first");
+    expect((await compact(engine, "budget")).compacted).toBe(true);
+    const first = await retry(engine, host);
+    expect(first.messages[2]?.content).toEqual([expect.objectContaining({ text: expect.stringContaining("[Tool results summary") })]);
+
+    const notice = { role: "user", content: "Continue the runtime event.", provenance: { kind: "inter_session" } };
+    host.append(notice);
+    host.append({ role: "assistant", content: [{ type: "toolCall", id: "image_call", name: "view_image", arguments: {} }] });
+    host.append({ role: "toolResult", toolCallId: "image_call", toolName: "view_image",
+      content: [{ type: "image", mimeType: "image/png", data: "aGVsbG8=" }] });
+    appendToolPairs(host, 12, "second");
+    if (reason === "overflow") host.append(overflowError());
+    const original = structuredClone(host.visibleMessages().map(({ message }) => message));
+    expect((await compact(engine, reason)).compacted).toBe(true);
+    const { messages } = await retry(engine, host);
+    expect(messages[2]).toEqual(first.messages[2]);
+    const image = messages.find(message => message.toolCallId === "image_call");
+    expect(image?.content).toEqual([expect.objectContaining({ text: expect.stringContaining("[Tool results summary") })]);
+    expect(messages).toHaveLength(original.length);
+    expect(messages.map((m, i) => m.role === "toolResult" ? { ...m, content: original[i]!.content } : m)).toEqual(original);
+    expect(messages.findLast(m => m.role === "toolResult")).toEqual(original.findLast(m => m.role === "toolResult"));
+    expect(host.visibleMessages().map(({ message }) => message)).toEqual(original);
+    expect(storedRows(db).map(row => row.entryId)).toEqual(storableIds(host));
+  });
+
+  it("accepts unambiguous strict replay IDs but not a collision with an uncovered result", async () => {
+    const { host, engine } = setup({ proactiveMidTurnCompaction: true });
+    const longId = `call_${"a".repeat(24)}|fc_${"b".repeat(24)}`;
+    const collision = `call_${"c".repeat(48)}`;
+    const strict = (id: string) => id.replace(/[^a-zA-Z0-9]/g, "").slice(0, 40);
+    host.append({ role: "user", content: "Read the files." });
+    function append(id: string) {
+      host.append({ role: "assistant", content: [{ type: "toolCall", id, name: "read", arguments: {} }] });
+      host.append({ role: "toolResult", toolCallId: id, toolName: "read",
+        content: [{ type: "text", text: "identical output ".repeat(250) }] });
+    }
+    append(longId);
+    append(collision);
+    appendToolPairs(host, 10, "other");
+    append(`${collision}2`);
+    expect((await compact(engine, "overflow")).compacted).toBe(true);
+    const raw = host.visibleMessages()[2]!.message;
+    const hashed = strict(collision).slice(0, 32) + createHash("sha256").update(collision).digest("hex").slice(0, 8);
+    const replay = [strict(longId), strict(collision), hashed, collision].map(toolCallId => ({ ...raw, toolCallId }));
+    const { messages } = await engine.assemble({
+      sessionId, sessionKey, runtimeSettings, messages: replay,
+      budget: { contextWindowTokens: 8_000, reserveTokens: 500, promptTokens: 8_100,
+        source: "transcript_estimate", compactionDeclined: true },
+    });
+    expect(messages.map(m => m.toolCallId)).toEqual(replay.map(m => m.toolCallId));
+    expect(messages[0]?.content).not.toEqual(raw.content);
+    expect(messages[1]).toEqual(replay[1]);
+    expect(messages[2]?.content).not.toEqual(raw.content);
+    expect(messages[3]?.content).not.toEqual(raw.content);
+  });
+
+  it("does not project across a new user request with the same text as a notification", async () => {
+    const { host, engine } = setup({ proactiveMidTurnCompaction: true });
+    appendToolTurn(host, "First request", 12, "before");
+    expect((await compact(engine, "budget")).compacted).toBe(true);
+    const prior = structuredClone(host.visibleMessages().map(({ message }) => message));
+    appendToolTurn(host, "Continue the runtime event.", 12, "after");
+    expect((await compact(engine, "overflow")).compacted).toBe(true);
+    const { messages } = await retry(engine, host);
+    expect(messages.slice(0, prior.length)).toEqual(prior);
+    expect(JSON.stringify(messages.slice(prior.length))).toContain("[Tool results summary");
+  });
+
+  it("uses verified summaries after the spend guard stops emergency compaction", async () => {
+    const { host, engine, db } = setup({ proactiveMidTurnCompaction: true, summaryMaxCallsPerWindow: 1 });
+    appendToolTurn(host, "Read these files.", 16, "partial");
+    host.append(overflowError());
+    expect(await compact(engine, "overflow")).toMatchObject({ ok: false, compacted: true, reason: "summary spend backoff open" });
+    const { messages } = await retry(engine, host);
+    expect(JSON.stringify(messages[2]?.content)).toContain("[Tool results summary");
+    expect(messages.at(-2)).toEqual(host.visibleMessages().at(-2)?.message);
+    expect(storedRows(db).map(row => row.entryId)).toEqual(storableIds(host));
+  });
 });
 
 describe("forced overflow recovery at the current-turn boundary (#1381)", () => {
