@@ -49,6 +49,7 @@ describe("LcmContextEngine metadata", () => {
       "runtimeContext",
       "runtimeSettings",
       "onProgress",
+      "budget",
     ]);
     expect(engine.info.transcriptSemantics).toEqual({
       currentTurnFence: "before-current-turn-entry-v1",

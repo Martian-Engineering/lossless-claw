@@ -54,6 +54,8 @@ describe("resolveLcmConfig", () => {
     expect(config.summarySpendBackoffMs).toBe(DEFAULT_SUMMARY_SPEND_BACKOFF_MS);
     expect(config.pruneHeartbeatOk).toBe(false);
     expect(config.proactiveThresholdCompactionMode).toBe("deferred");
+    expect(config.proactiveMidTurnCompaction).toBe(false);
+    expect(manifest.configSchema.properties.proactiveMidTurnCompaction).toEqual({ type: "boolean", default: false });
     expect(config.cacheAwareCompaction).toEqual({
       enabled: true,
       cacheTTLSeconds: 300,
@@ -137,6 +139,7 @@ describe("resolveLcmConfig", () => {
       condensedMinFanout: 2,
       pruneHeartbeatOk: true,
       proactiveThresholdCompactionMode: "inline",
+      proactiveMidTurnCompaction: true,
       enabled: false,
       cacheAwareCompaction: {
         enabled: false,
@@ -190,6 +193,7 @@ describe("resolveLcmConfig", () => {
     expect(config.condensedMinFanout).toBe(2);
     expect(config.pruneHeartbeatOk).toBe(true);
     expect(config.proactiveThresholdCompactionMode).toBe("inline");
+    expect(config.proactiveMidTurnCompaction).toBe(true);
     expect(config.cacheAwareCompaction).toEqual({
       enabled: false,
       cacheTTLSeconds: 900,

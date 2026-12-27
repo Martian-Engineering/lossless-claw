@@ -72,6 +72,8 @@ export interface CompactUntilUnderResult {
 }
 
 export interface CompactionConfig {
+  /** Preserve isolated initiating requests across tool-loop sweeps. */
+  proactiveMidTurnCompaction?: boolean;
   /** Context threshold as fraction of budget (default 0.75) */
   contextThreshold: number;
   /** Number of fresh tail turns to protect (default 8) */
@@ -1257,6 +1259,18 @@ export class CompactionEngine {
         leafScanAfterOrdinal,
         recoveryTailMaxTokens,
       );
+      // A previous in-turn sweep can leave the initiating request alone in
+      // front of its summaries. Summarizing just that request can grow the
+      // prompt and end the sweep before it reaches the next tool group.
+      const first = leafChunk.items[0];
+      if (input.allowCurrentTurnCompaction && this.config.proactiveMidTurnCompaction &&
+          leafChunk.items.length === 1 && first?.messageId != null &&
+          (await this.conversationStore.getMessageById(first.messageId))?.role === "user" &&
+          (await this.getContextItemsCached(conversationId)).some(item =>
+            item.ordinal === first.ordinal + 1 && item.itemType === "summary")) {
+        leafScanAfterOrdinal = first.ordinal;
+        continue;
+      }
       if (leafChunk.items.length === 0 && input.allowCurrentTurnCompaction) {
         leafChunk = await this.selectOverflowLeafChunk(
           conversationId, freshTailCountOverride, leafScanAfterOrdinal, leafChunkTokensOverride,

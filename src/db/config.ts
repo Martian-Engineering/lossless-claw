@@ -174,6 +174,8 @@ export type LcmConfig = {
   enableSummaryThinking: boolean;
   /** Controls whether proactive threshold compaction runs inline or is deferred. */
   proactiveThresholdCompactionMode: ProactiveThresholdCompactionMode;
+  /** Ask capable hosts to compact at a settled tool boundary. */
+  proactiveMidTurnCompaction?: boolean;
   /** Lossless-owned JSONL log file, written in addition to the OpenClaw runtime logger. */
   independentLogFile: IndependentLogFileConfig;
   /** Hard ceiling for assembly token budget — caps runtime-provided and fallback budgets. */
@@ -778,6 +780,7 @@ export function resolveLcmConfigWithDiagnostics(
           ? env.LCM_ENABLE_SUMMARY_THINKING === "true"
           : toBool(pc.enableSummaryThinking) ?? true,
       proactiveThresholdCompactionMode,
+      proactiveMidTurnCompaction: toBool(pc.proactiveMidTurnCompaction) ?? false,
       independentLogFile: {
         enabled:
           env.LCM_LOG_FILE_ENABLED !== undefined

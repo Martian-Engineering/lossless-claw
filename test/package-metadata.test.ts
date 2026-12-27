@@ -14,6 +14,7 @@ describe("package OpenClaw compatibility metadata", () => {
     expect(packageJson.openclaw.compat.tested).toEqual([
       "2026.9.4",
       groupedSettingsOpenClawVersion,
+      "2026.12.16",
     ]);
     expect(packageJson.peerDependenciesMeta.openclaw.optional).toBe(true);
     expect(packageJson.openclaw.build.openclawVersion).toBe("2026.9.4");

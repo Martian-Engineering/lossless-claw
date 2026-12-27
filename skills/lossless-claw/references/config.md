@@ -365,6 +365,23 @@ Env override:
 
 - `LCM_ENABLE_SUMMARY_THINKING`
 
+### `proactiveMidTurnCompaction`
+
+OpenClaw 2026.12.5 introduced the optional tool-loop budget and compaction request API.
+Use **2026.12.12 or later** so the first request after a retry can use shortened
+results from the active turn. On 2026.12.5–2026.12.11 a retry can resend the
+original results and exceed the model's limit. Leave this option off if you
+cannot upgrade and want the existing turn-boundary behavior.
+
+Set `proactiveMidTurnCompaction` to `true` to compare the projected request size
+with `contextThreshold` times the context window after the response reserve.
+OpenClaw decides when tool calls have settled. A request may pause the turn for
+summarization and incur additional model calls. This option defaults to `false`.
+On proactive and emergency retries, only tool results covered by a saved
+summary are eligible for replacement in the model's prompt. The original
+transcript and call/result order are preserved. Hosts without a tool-loop
+budget or transcript reader retain the existing turn-boundary behavior.
+
 ### `proactiveThresholdCompactionMode`
 
 Controls whether proactive threshold compaction is deferred into maintenance debt or kept inline for legacy behavior.

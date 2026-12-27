@@ -43,7 +43,18 @@ export type ContextEngineRuntimeSettings = {
   [key: string]: unknown;
 };
 
+/** Optional OpenClaw tool-loop assembly contract introduced in 2026.12.5. */
+export type ToolLoopBudget = {
+  contextWindowTokens: number;
+  reserveTokens: number;
+  promptTokens: number;
+  source: "provider_context_usage" | "transcript_estimate";
+  measuredTokens?: number;
+  compactionDeclined: boolean;
+};
+
 export type AssembleResult = {
+  requestCompaction?: boolean;
   messages: AgentMessage[];
   estimatedTokens: number;
   /** Ask OpenClaw to include pre-assembly history in its overflow precheck. */
@@ -111,6 +122,7 @@ export type ContextEngineInfo = {
     turnAdvancementIdempotency?: "atomic-idempotent-v1";
   };
   ownsCompaction?: boolean;
+  activeTurnProjection?: "tool-results";
   turnMaintenanceMode?: "background" | "inline" | string;
   hostRequirements?: Partial<Record<ContextEngineOperation, ContextEngineHostRequirements>>;
 };
@@ -221,6 +233,7 @@ export type PluginSessionActionResult =
 
 export type AgentMessage = {
   role: string;
+  provenance?: { kind?: string };
   content?: any;
   /** Optional host-owned envelope. Field values remain untrusted model input. */
   __openclaw?: {
@@ -328,6 +341,7 @@ export type ContextEngine = {
     isHeartbeat?: boolean;
   }): Promise<{ status: "committed" | "duplicate" }>;
   assemble(params: {
+    budget?: ToolLoopBudget;
     sessionId: string;
     sessionKey?: string;
     messages: AgentMessage[];
