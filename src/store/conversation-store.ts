@@ -9,6 +9,7 @@ import { appendConversationScopeConstraint } from "./conversation-scope.js";
 import { sanitizeFts5Query } from "./fts5-sanitize.js";
 import { buildLikeSearchPlan, containsCjk, createFallbackSnippet } from "./full-text-fallback.js";
 import { buildMessageIdentityHash } from "./message-identity.js";
+import { RUNTIME_PART_METADATA, RUNTIME_PART_VISIBLE } from "./runtime-part-sql.js";
 import { parseUtcTimestamp, parseUtcTimestampOrNull } from "./parse-utc-timestamp.js";
 import { buildFtsOrderBy, type SearchSort } from "./full-text-sort.js";
 import { compileSafeSearchRegex } from "./search-regex.js";
@@ -1352,8 +1353,10 @@ export class ConversationStore {
       }
       const parts = this.db.prepare(
         `SELECT part_id, message_id, session_id, part_type, ordinal, text_content,
-                tool_call_id, tool_name, tool_input, tool_output, metadata
-         FROM message_parts WHERE message_id IN (${bindings}) ORDER BY message_id, ordinal`,
+                tool_call_id, tool_name, tool_input, tool_output, ${RUNTIME_PART_METADATA} AS metadata
+         FROM message_parts AS mp
+         WHERE message_id IN (${bindings}) AND ${RUNTIME_PART_VISIBLE}
+         ORDER BY message_id, ordinal`,
       ).all(...batch) as unknown as MessagePartRow[];
       for (const part of parts) {
         result.get(part.message_id)?.parts.push(toMessagePartRecord(part));
@@ -1428,9 +1431,9 @@ export class ConversationStore {
          tool_name,
          tool_input,
          tool_output,
-         metadata
-       FROM message_parts
-       WHERE message_id = ?
+         ${RUNTIME_PART_METADATA} AS metadata
+       FROM message_parts AS mp
+       WHERE message_id = ? AND ${RUNTIME_PART_VISIBLE}
        ORDER BY ordinal`,
       )
       .all(messageId) as unknown as MessagePartRow[];
