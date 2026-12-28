@@ -262,6 +262,8 @@ export type ContextEngineSessionTarget = {
 };
 
 export type ContextEngineRuntimeContext = {
+  /** Original user entry for the host's active recovery request, if available. */
+  requestFromEntryId?: string;
   sessionTarget?: ContextEngineSessionTarget;
   transcriptStorage?: {
     kind?: string;
@@ -368,7 +370,7 @@ export type ContextEngine = {
     currentTokenCount?: number;
     compactionTarget?: "budget" | "threshold";
     customInstructions?: string;
-    runtimeContext?: Record<string, unknown>;
+    runtimeContext?: ContextEngineRuntimeContext;
     runtimeSettings?: ContextEngineRuntimeSettings;
     legacyParams?: Record<string, unknown>;
     /** Why the host requested compaction; "manual" is an operator's /compact. */

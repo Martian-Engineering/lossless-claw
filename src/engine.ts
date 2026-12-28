@@ -5082,7 +5082,11 @@ export class LcmContextEngine implements ContextEngine {
   }
 
   /** Reconcile the complete recovery snapshot while the caller owns the session queue. */
-  private async reconcileOverflowTranscript(target: SessionTranscriptReadTarget, turn?: VisibleSessionTranscriptMessageEntry[]): Promise<string | undefined> {
+  private async reconcileOverflowTranscript(
+    target: SessionTranscriptReadTarget,
+    turn?: VisibleSessionTranscriptMessageEntry[],
+    requestFromEntryId?: unknown,
+  ): Promise<string | undefined> {
     const read = this.deps.readVisibleSessionTranscriptMessageEntries;
     if (!read) return "visible transcript projection unavailable";
     const entries = await read(target);
@@ -5092,6 +5096,17 @@ export class LcmContextEngine implements ContextEngine {
     const ids = entries.map((entry) => entry.entryId);
     if (ids.some((id) => !id?.trim()) || new Set(ids).size !== ids.length) {
       return "ambiguous visible transcript identities for overflow recovery";
+    }
+
+    // Host admission and the latest user-role row can differ when notifications
+    // arrive mid-turn. A supplied boundary must belong to this visible snapshot.
+    let admittedIndex = latestUserIndex;
+    if (requestFromEntryId !== undefined) {
+      if (typeof requestFromEntryId !== "string" || !requestFromEntryId.trim()) {
+        return "invalid recovery request entry";
+      }
+      admittedIndex = ids.indexOf(requestFromEntryId);
+      if (entries[admittedIndex]?.message.role !== "user") return "invalid recovery request entry";
     }
 
     // Retain every source row before changing context projection. Bootstrap's
@@ -5118,18 +5133,20 @@ export class LcmContextEngine implements ContextEngine {
       throw new Error(`overflow transcript sync ${synced.outcome.status}${synced.outcome.detail ? `: ${synced.outcome.detail}` : ""}`);
     }
     if (turn) {
-      const start = projectionStart(entries, latestUserIndex);
+      const start = requestFromEntryId === undefined
+        ? projectionStart(entries, latestUserIndex)
+        : admittedIndex;
       for (let i = start; i < entries.length; i++) turn.push(entries[i]!);
     }
     return this.conversationStore.withTransaction(() =>
-      this.verifyOverflowTurnCoverage(synced.conversationId, entries, latestUserIndex),
+      this.verifyOverflowTurnCoverage(synced.conversationId, entries, latestUserIndex, admittedIndex),
     );
   }
 
   /**
    * Overflow recovery may compact only a fully represented current turn:
-   * every visible entry from the latest user message on must be stored, in
-   * order, as the raw tail of the context projection. The only entries exempt
+   * every entry from admission must be stored, and the latest user-led raw
+   * tail must remain in visible order. The only entries exempt
    * from storage are those ingestion declines by payload alone (for example
    * the empty provider error a failed overflow request appends); they never
    * receive a row, so the next user turn is not required to excuse them.
@@ -5138,11 +5155,12 @@ export class LcmContextEngine implements ContextEngine {
     conversationId: number,
     entries: VisibleSessionTranscriptMessageEntry[],
     latestUserIndex: number,
+    admittedIndex: number,
   ): Promise<undefined> {
     // Reconciliation may deliberately skip uncertain history. Only a fully
     // represented current turn may authorize the recovery-only tail exception.
     const ids = entries.map((entry) => entry.entryId);
-    const turn = entries.slice(latestUserIndex)
+    const turn = entries.slice(admittedIndex)
       .filter((entry) => hasPersistableMessageRole(entry.message));
     const turnIds = new Set(turn.map((entry) => entry.entryId));
     const turnOrder = new Map(turn.map((entry, index) => [entry.entryId, index]));
@@ -5156,7 +5174,10 @@ export class LcmContextEngine implements ContextEngine {
     const raw = await Promise.all(context.filter((item) => item.messageId != null)
       .map((item) => this.conversationStore.getMessageById(item.messageId!)));
     const userIndex = raw.findLastIndex((message) => message?.role === "user");
-    const currentRaw = userIndex < 0 ? [] : raw.slice(userIndex);
+    const firstRaw = admittedIndex === latestUserIndex ? userIndex : raw.findIndex(
+      message => message?.transcriptEntryId && turnIds.has(message.transcriptEntryId),
+    );
+    const currentRaw = firstRaw < 0 ? [] : raw.slice(firstRaw);
     // Raw rows must follow visible order; earlier recoveries may have
     // summarized some of them, so the tail is an ordered subsequence.
     const rawPositions = currentRaw.map((message) =>
@@ -5248,9 +5269,12 @@ export class LcmContextEngine implements ContextEngine {
           this.deps.readVisibleSessionTranscriptMessageEntries !== undefined;
         const turn: VisibleSessionTranscriptMessageEntry[] | undefined =
           this.info.activeTurnProjection && authoritativeRecovery ? [] : undefined;
+        const requestFromEntryId = turn ? params.runtimeContext?.requestFromEntryId : undefined;
+        // A failed admission must not leave a previous request's receipts live.
+        if (requestFromEntryId !== undefined) this.toolLoopProjections.delete(params.sessionId);
         if (authoritativeRecovery) {
           try {
-            const reason = await this.reconcileOverflowTranscript(recoveryTarget, turn);
+            const reason = await this.reconcileOverflowTranscript(recoveryTarget, turn, requestFromEntryId);
             if (reason) return { ok: false, compacted: false, reason };
           } catch (error) {
             return { ok: false, compacted: false, reason: `overflow transcript unavailable: ${describeLogError(error)}` };
@@ -5299,7 +5323,8 @@ export class LcmContextEngine implements ContextEngine {
         const result: CompactResult & { pending?: boolean } = authoritativeRecovery
           ? await this.executeCompactionCore(execution)
           : await this.executePendingCompactionCore(execution);
-        if (turn && result.compacted) {
+        // Validated no-op retries can reuse summaries committed before a failed read.
+        if (turn && (result.compacted || requestFromEntryId !== undefined)) {
           const projection = await collectToolLoopProjection(
             turn, conversation.conversationId, this.conversationStore, this.summaryStore,
           );

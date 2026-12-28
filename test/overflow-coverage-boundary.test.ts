@@ -108,17 +108,18 @@ function setup(overrides: Partial<typeof config> & { proactiveMidTurnCompaction?
     content: [{ type: "text", text: "Completed reads found deployment evidence; see linked raw messages." }],
   }));
   const warn = vi.fn();
+  const readEntries = vi.fn(host.readVisibleEntries);
   const { engine, db } = createEngineWithDepsOverridesAndDb(
     {
       complete,
       readSessionTranscriptVisibleMessageDelta: host.readVisibleDelta,
       readSessionTranscriptRawDelta: host.readRawDelta,
-      readVisibleSessionTranscriptMessageEntries: vi.fn(host.readVisibleEntries),
+      readVisibleSessionTranscriptMessageEntries: readEntries,
       log: { info: vi.fn(), debug: vi.fn(), warn, error: vi.fn() },
     },
     { ...config, ...overrides },
   );
-  return { host, engine, db, complete, warn };
+  return { host, engine, db, complete, warn, readEntries };
 }
 
 function recover(engine: LcmContextEngine) {
@@ -216,12 +217,115 @@ describe("active tool results during recovery", () => {
     });
   }
 
-  function compact(engine: LcmContextEngine, reason: "budget" | "overflow") {
+  function compact(
+    engine: LcmContextEngine,
+    reason: "budget" | "overflow",
+    runtimeContext?: Record<string, unknown>,
+  ) {
     return engine.compact({
       sessionId, sessionKey, sessionTarget, sessionFile: "", runtimeSettings,
-      tokenBudget: 8_000, force: true, reason, compactionTarget: "budget",
+      tokenBudget: 8_000, force: true, reason, compactionTarget: "budget", runtimeContext,
     });
   }
+
+  it.each(["budget", "overflow"] as const)("uses the admitted entry across unmarked notifications during %s", async (reason) => {
+    const { host, engine, db } = setup({ proactiveMidTurnCompaction: true });
+    const requestFromEntryId = host.append({ role: "user", content: "Inspect the files" });
+    appendToolPairs(host, 12, "early");
+    host.append({ role: "user", content: "Runtime notification" });
+    appendToolPairs(host, 12, "late");
+    if (reason === "overflow") host.append(overflowError());
+    const original = structuredClone(host.visibleMessages().map(({ message }) => message));
+    const result = await compact(engine, reason, { requestFromEntryId });
+    expect(result.compacted).toBe(true);
+    const { messages } = await retry(engine, host);
+    expect(JSON.stringify(messages[2]?.content)).toContain("[Tool results summary");
+    expect(messages.findLast(m => m.role === "toolResult")).toEqual(original.findLast(m => m.role === "toolResult"));
+    expect(messages.map((m, i) => m.role === "toolResult" ? { ...m, content: original[i]!.content } : m)).toEqual(original);
+    expect(storedRows(db).map(row => row.entryId)).toEqual(storableIds(host));
+  });
+
+  it("honors an inter-session request as the start, even after an earlier projection", async () => {
+    const { host, engine } = setup({ proactiveMidTurnCompaction: true });
+    appendToolTurn(host, "Previous request", 12, "before");
+    expect((await compact(engine, "budget")).compacted).toBe(true);
+    const prior = structuredClone(host.visibleMessages().map(({ message }) => message));
+    const requestFromEntryId = host.append({
+      role: "user", content: "New request", provenance: { kind: "inter_session" },
+    });
+    appendToolPairs(host, 12, "after");
+    expect((await compact(engine, "overflow", { requestFromEntryId })).compacted).toBe(true);
+    const { messages } = await retry(engine, host);
+    expect(messages.slice(0, prior.length)).toEqual(prior);
+    expect(JSON.stringify(messages.slice(prior.length))).toContain("[Tool results summary");
+  });
+
+  it("keeps verified coverage on a no-op retry but not after a stale admission", async () => {
+    const { host, engine } = setup({ proactiveMidTurnCompaction: true });
+    const requestFromEntryId = host.append({ role: "user", content: "Inspect the files" });
+    appendToolPairs(host, 12, "finished");
+    expect(await compact(engine, "budget", { requestFromEntryId })).toMatchObject({ ok: true, compacted: true });
+    const first = await retry(engine, host);
+    expect(JSON.stringify(first.messages[2]?.content)).toContain("[Tool results summary");
+    expect((await compact(engine, "overflow", { requestFromEntryId })).compacted).toBe(false);
+    expect((await retry(engine, host)).messages[2]).toEqual(first.messages[2]);
+    expect((await compact(engine, "overflow", { requestFromEntryId: "stale" })).ok).toBe(false);
+    expect((await retry(engine, host)).messages[2]).toEqual(host.visibleMessages()[2]!.message);
+    expect(await compact(engine, "overflow", { requestFromEntryId })).toMatchObject({ ok: true, compacted: false });
+    expect((await retry(engine, host)).messages[2]).toEqual(first.messages[2]);
+  });
+
+  it("restores verified links after the visible transcript becomes readable again", async () => {
+    const { host, engine, readEntries } = setup({ proactiveMidTurnCompaction: true });
+    const requestFromEntryId = host.append({ role: "user", content: "Inspect the files" });
+    appendToolPairs(host, 12, "readable");
+    expect((await compact(engine, "budget", { requestFromEntryId })).compacted).toBe(true);
+    const first = await retry(engine, host);
+    readEntries.mockRejectedValueOnce(new Error("transcript unavailable"));
+    expect((await compact(engine, "overflow", { requestFromEntryId })).ok).toBe(false);
+    expect((await retry(engine, host)).messages[2]).toEqual(host.visibleMessages()[2]!.message);
+    expect(await compact(engine, "overflow", { requestFromEntryId })).toMatchObject({ ok: true, compacted: false });
+    expect((await retry(engine, host)).messages[2]).toEqual(first.messages[2]);
+  });
+
+  it("rejects a missing result before the latest notification within the admitted turn", async () => {
+    const { host, engine, db, complete } = setup({ proactiveMidTurnCompaction: true });
+    const requestFromEntryId = host.append({ role: "user", content: "Inspect the files" });
+    appendToolPairs(host, 6, "early");
+    host.append({ role: "user", content: "Runtime notification" });
+    appendToolPairs(host, 6, "late");
+    const visible = host.visibleMessages();
+    for (const event of visible) {
+      if (event === visible[4]) continue;
+      await seedStoredMessage(engine, {
+        sessionId, sessionKey,
+        message: attachTranscriptEntryMeta(event.message, { entryId: event.id, parentId: event.parentId, timestamp: null }),
+      });
+    }
+    const before = storedRows(db);
+    const result = await compact(engine, "overflow", { requestFromEntryId });
+    expect(result).toMatchObject({ ok: false, compacted: false });
+    expect(result.reason).toContain(REFUSED);
+    expect(complete).not.toHaveBeenCalled();
+    expect(storedRows(db)).toEqual(before);
+  });
+
+  it("keeps ordinary recovery independent of the optional projection contract", async () => {
+    const { host, engine } = setup();
+    appendToolTurn(host, "Inspect the files", 12, "ordinary");
+    expect((await compact(engine, "overflow", { requestFromEntryId: "unknown" })).compacted).toBe(true);
+  });
+
+  it.each([null, 42, "", "  ", "absent", "not-a-user"])("refuses an invalid host boundary (%j) before ingestion", async requestFromEntryId => {
+    const { host, engine, complete, db } = setup({ proactiveMidTurnCompaction: true });
+    appendToolTurn(host, "First", 12, "first");
+    host.append({ role: "assistant", content: "Done" }, { entryId: "not-a-user" });
+    expect(await compact(engine, "overflow", { requestFromEntryId })).toMatchObject({
+      ok: false, compacted: false, reason: "invalid recovery request entry",
+    });
+    expect(complete).not.toHaveBeenCalled();
+    expect(storedRows(db)).toEqual([]);
+  });
 
   it.each(["budget", "overflow"] as const)("keeps covered results across a notification and %s recovery", async (reason) => {
     const { host, engine, db } = setup({ proactiveMidTurnCompaction: true });
