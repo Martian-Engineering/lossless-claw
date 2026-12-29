@@ -1,10 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
+import packageJson from "../../package.json" with { type: "json" };
 import {
   invalidatePendingContextPositions,
   resequenceContextItemsInTransaction,
 } from "./context-ordinals.js";
 import { getLcmDbFeatures } from "./features.js";
+import { isSqliteBusyError } from "./sqlite-errors.js";
 import {
   canonicalizeOpenClawInboundMetadataIdentityContent,
   canonicalizeOpenClawInboundMetadataIdentityContentBeforeHistoryRecap,
@@ -14,6 +16,53 @@ import { parseUtcTimestampOrNull } from "../store/parse-utc-timestamp.js";
 
 type MigrationLogger = {
   info?: (message: string) => void;
+};
+
+/**
+ * Monotonic integer schema version supported by this lossless-claw binary.
+ * Bump manually whenever a migration introduces a forward-only / breaking
+ * schema change that older binaries must refuse to open.
+ */
+export const BINARY_SCHEMA_VERSION = 1;
+
+export type RunLcmMigrationsOptions = {
+  fts5Available?: boolean;
+  log?: MigrationLogger;
+  binarySchemaVersion?: number;
+  binaryVersion?: string;
+};
+
+export class LcmSchemaVersionError extends Error {
+  readonly dbVersion: number | null;
+  readonly binarySchemaVersion: number;
+  readonly dbBinaryVersion: string | null;
+
+  constructor(
+    message: string,
+    details: {
+      dbVersion: number | null;
+      binarySchemaVersion: number;
+      dbBinaryVersion: string | null;
+    },
+  ) {
+    super(message);
+    this.name = "LcmSchemaVersionError";
+    this.dbVersion = details.dbVersion;
+    this.binarySchemaVersion = details.binarySchemaVersion;
+    this.dbBinaryVersion = details.dbBinaryVersion;
+  }
+}
+
+type StoredSchemaVersionRow = {
+  version: unknown;
+  binary_version: unknown;
+  upgraded_at: unknown;
+};
+
+type ValidatedSchemaVersion = {
+  version: number;
+  binaryVersion: string;
+  upgradedAt: string | null;
 };
 
 type SummaryColumnInfo = {
@@ -1241,11 +1290,203 @@ function ensureStandaloneFtsTable(db: DatabaseSync, spec: FtsTableSpec): void {
   db.exec(spec.seedSql);
 }
 
+function resolveTargetSchemaVersion(binarySchemaVersion: number | undefined): number {
+  const resolved = binarySchemaVersion ?? BINARY_SCHEMA_VERSION;
+  if (
+    typeof resolved !== "number" ||
+    !Number.isFinite(resolved) ||
+    !Number.isSafeInteger(resolved) ||
+    resolved < 1
+  ) {
+    throw new RangeError(
+      `Invalid binarySchemaVersion: expected a positive safe integer, got ${String(resolved)}`,
+    );
+  }
+  return resolved;
+}
+
+function resolveTargetBinaryVersion(binaryVersion: string | undefined): string {
+  if (typeof binaryVersion === "string") {
+    const trimmed = binaryVersion.trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+  const packageVersion =
+    typeof packageJson?.version === "string" ? packageJson.version.trim() : "";
+  return packageVersion.length > 0 ? packageVersion : "unknown";
+}
+
+function readAndCheckSchemaVersion(
+  db: DatabaseSync,
+  targetSchemaVersion: number,
+): ValidatedSchemaVersion | null {
+  const tableRow = db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'lcm_schema_version' LIMIT 1`,
+    )
+    .get() as TableNameRow | undefined;
+  if (!tableRow?.name) {
+    return null;
+  }
+
+  let row: StoredSchemaVersionRow | undefined;
+  try {
+    row = db
+      .prepare(
+        `SELECT version, binary_version, upgraded_at FROM lcm_schema_version WHERE id = 1`,
+      )
+      .get() as StoredSchemaVersionRow | undefined;
+  } catch (error) {
+    if (isSqliteBusyError(error)) {
+      throw error;
+    }
+    throw new LcmSchemaVersionError(
+      `Database table lcm_schema_version could not be read (${describeMigrationError(error)}). ` +
+        `This binary supports schema version ${targetSchemaVersion}. ` +
+        `Do not run an older binary against a newer database. ` +
+        `Upgrade lossless-claw or restore a compatible backup.`,
+      {
+        dbVersion: null,
+        binarySchemaVersion: targetSchemaVersion,
+        dbBinaryVersion: null,
+      },
+    );
+  }
+
+  if (!row) {
+    let totalRows = 0;
+    try {
+      const countRow = db
+        .prepare(`SELECT COUNT(*) AS count FROM lcm_schema_version`)
+        .get() as { count?: unknown } | undefined;
+      totalRows = typeof countRow?.count === "number" ? countRow.count : -1;
+    } catch (error) {
+      if (isSqliteBusyError(error)) {
+        throw error;
+      }
+      throw new LcmSchemaVersionError(
+        `Database table lcm_schema_version could not be inspected (${describeMigrationError(error)}). ` +
+          `This binary supports schema version ${targetSchemaVersion}. ` +
+          `Do not run an older binary against a newer database. ` +
+          `Upgrade lossless-claw or restore a compatible backup.`,
+        {
+          dbVersion: null,
+          binarySchemaVersion: targetSchemaVersion,
+          dbBinaryVersion: null,
+        },
+      );
+    }
+
+    if (totalRows !== 0) {
+      throw new LcmSchemaVersionError(
+        `Database table lcm_schema_version is missing the expected id = 1 pin row (found ${totalRows} unexpected row(s)). ` +
+          `This binary supports schema version ${targetSchemaVersion}. ` +
+          `Refusing to start or mutate the database. Inspect the database, upgrade lossless-claw, or restore a compatible backup.`,
+        {
+          dbVersion: null,
+          binarySchemaVersion: targetSchemaVersion,
+          dbBinaryVersion: null,
+        },
+      );
+    }
+    return null;
+  }
+
+  const storedBinaryVersion =
+    typeof row.binary_version === "string" && row.binary_version.trim().length > 0
+      ? row.binary_version.trim()
+      : null;
+
+  const rawVersion = row.version;
+  if (
+    typeof rawVersion !== "number" ||
+    !Number.isFinite(rawVersion) ||
+    !Number.isSafeInteger(rawVersion) ||
+    rawVersion < 1
+  ) {
+    throw new LcmSchemaVersionError(
+      `Database lcm_schema_version contains an invalid schema version (${String(rawVersion)})` +
+        (storedBinaryVersion ? ` written by lossless-claw ${storedBinaryVersion}` : "") +
+        `. This binary supports schema version ${targetSchemaVersion}. ` +
+        `Refusing to start or mutate the database. Inspect the database, upgrade lossless-claw, or restore a compatible backup.`,
+      {
+        dbVersion: null,
+        binarySchemaVersion: targetSchemaVersion,
+        dbBinaryVersion: storedBinaryVersion,
+      },
+    );
+  }
+
+  if (rawVersion > targetSchemaVersion) {
+    const displayedBinaryVersion = storedBinaryVersion ?? "unknown";
+    const upgradeGuidance = storedBinaryVersion
+      ? `Upgrade lossless-claw to at least ${storedBinaryVersion}`
+      : "Upgrade lossless-claw to a newer version";
+    throw new LcmSchemaVersionError(
+      `Incompatible database schema version: database is at schema version ${rawVersion} ` +
+        `(created/upgraded by lossless-claw ${displayedBinaryVersion}), ` +
+        `but this binary only supports up to schema version ${targetSchemaVersion}. ` +
+        `Do not run an older binary against a newer database. ` +
+        `${upgradeGuidance} or restore a compatible backup.`,
+      {
+        dbVersion: rawVersion,
+        binarySchemaVersion: targetSchemaVersion,
+        dbBinaryVersion: displayedBinaryVersion,
+      },
+    );
+  }
+
+  return {
+    version: rawVersion,
+    binaryVersion: storedBinaryVersion ?? "unknown",
+    upgradedAt: typeof row.upgraded_at === "string" ? row.upgraded_at : null,
+  };
+}
+
+function recordSchemaVersion(
+  db: DatabaseSync,
+  existing: ValidatedSchemaVersion | null,
+  targetSchemaVersion: number,
+  targetBinaryVersion: string,
+): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS lcm_schema_version (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      version INTEGER NOT NULL,
+      binary_version TEXT NOT NULL,
+      upgraded_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+
+  if (existing === null) {
+    db.prepare(
+      `INSERT INTO lcm_schema_version (id, version, binary_version, upgraded_at)
+       VALUES (1, ?, ?, datetime('now'))`,
+    ).run(targetSchemaVersion, targetBinaryVersion);
+    return;
+  }
+
+  if (existing.version < targetSchemaVersion) {
+    db.prepare(
+      `UPDATE lcm_schema_version
+       SET version = ?, binary_version = ?, upgraded_at = datetime('now')
+       WHERE id = 1`,
+    ).run(targetSchemaVersion, targetBinaryVersion);
+  }
+}
+
 export function runLcmMigrations(
   db: DatabaseSync,
-  options?: { fts5Available?: boolean; log?: MigrationLogger },
+  options?: RunLcmMigrationsOptions,
 ): void {
   const log = options?.log;
+  const targetSchemaVersion = resolveTargetSchemaVersion(options?.binarySchemaVersion);
+  const targetBinaryVersion = resolveTargetBinaryVersion(options?.binaryVersion);
+
+  // Fail closed before acquiring write locks or executing any DDL/DML.
+  readAndCheckSchemaVersion(db, targetSchemaVersion);
+
   let transactionActive = false;
   // v4.2 adversarial review P1: prevent instant SQLITE_BUSY when the
   // gateway has a writer in flight on the live DB.
@@ -1254,6 +1495,10 @@ export function runLcmMigrations(
   transactionActive = true;
 
   try {
+    // Re-check under the exclusive transaction lock before any schema mutation
+    // in case a concurrent process upgraded the DB between the pre-check and lock acquisition.
+    const existingSchemaVersion = readAndCheckSchemaVersion(db, targetSchemaVersion);
+
     db.exec(`
     CREATE TABLE IF NOT EXISTS conversations (
       conversation_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1866,6 +2111,11 @@ export function runLcmMigrations(
         }
       });
     }
+
+    runMigrationStep("recordSchemaVersion", log, () =>
+      recordSchemaVersion(db, existingSchemaVersion, targetSchemaVersion, targetBinaryVersion),
+    );
+
     db.exec(`COMMIT`);
     transactionActive = false;
   } catch (error) {

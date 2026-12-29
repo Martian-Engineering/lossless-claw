@@ -47,7 +47,7 @@ import {
 import { readRuntimeModelContext } from "./runtime-model.js";
 import type { LcmConfig } from "./db/config.js";
 import { getLcmDbFeatures } from "./db/features.js";
-import { runLcmMigrations } from "./db/migration.js";
+import { LcmSchemaVersionError, runLcmMigrations } from "./db/migration.js";
 import { isSqliteBusyError } from "./db/sqlite-errors.js";
 import {
   createDelegatedExpansionGrant,
@@ -569,6 +569,9 @@ export class LcmContextEngine implements ContextEngine {
       this.deps.log.error(
         `[lcm] Migration failed after ${formatDurationMs(Date.now() - migrationStartedAt)}: ${err instanceof Error ? err.message : String(err)}`,
       );
+      if (err instanceof LcmSchemaVersionError) {
+        throw err;
+      }
     }
 
     this.fts5Available = getLcmDbFeatures(this.db).fts5Available;
@@ -5027,6 +5030,9 @@ export class LcmContextEngine implements ContextEngine {
       };
       return result;
     } catch (err) {
+      if (err instanceof LcmSchemaVersionError) {
+        throw err;
+      }
       this.deps.log.debug(
         `[lcm] assemble: failed for session=${params.sessionId}${params.sessionKey?.trim() ? ` sessionKey=${params.sessionKey.trim()}` : ""} error=${describeLogError(err)}`,
       );

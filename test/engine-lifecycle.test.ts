@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import packageJson from "../package.json" with { type: "json" };
 import { createLcmDatabaseConnection } from "../src/db/connection.js";
+import { BINARY_SCHEMA_VERSION, LcmSchemaVersionError } from "../src/db/migration.js";
 import { LcmContextEngine } from "../src/engine.js";
 import type { AgentMessage } from "../src/openclaw-bridge.js";
 import { resetStartupBannerLogsForTests } from "../src/startup-banner-log.js";
@@ -130,6 +131,88 @@ describe("LcmContextEngine metadata", () => {
 
     expect(journal.journal_mode).toBe("wal");
     expect(busy.timeout).toBe(30000);
+  });
+
+  it("refuses to start LcmContextEngine when database schema version is newer than binary", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "lossless-claw-db-"));
+    tempDirs.push(tempDir);
+    const dbPath = join(tempDir, "newer-schema.db");
+    const db = createLcmDatabaseConnection(dbPath);
+    db.exec(`
+      CREATE TABLE lcm_schema_version (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL,
+        binary_version TEXT NOT NULL,
+        upgraded_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO lcm_schema_version (id, version, binary_version)
+      VALUES (1, ${BINARY_SCHEMA_VERSION + 1}, '9.0.0');
+    `);
+
+    const deps = createTestDeps(createTestConfig(dbPath));
+    expect(() => new LcmContextEngine(deps, db)).toThrow(LcmSchemaVersionError);
+
+    const tables = (
+      db
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(tables).toEqual(["lcm_schema_version"]);
+  });
+
+  it("propagates LcmSchemaVersionError from assemble() after constructor migration deferred on a transient error", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "lossless-claw-db-"));
+    tempDirs.push(tempDir);
+    const dbPath = join(tempDir, "deferred-newer-schema.db");
+    const db = createLcmDatabaseConnection(dbPath);
+
+    let failNextBegin = true;
+    const wrappedDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "exec") {
+          return (sql: string) => {
+            if (failNextBegin && sql.trim() === "BEGIN EXCLUSIVE") {
+              failNextBegin = false;
+              throw Object.assign(new Error("database is locked"), { errcode: 5 });
+            }
+            return target.exec(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const deps = createTestDeps(createTestConfig(dbPath));
+    // Constructor catches the transient SQLITE_BUSY error and defers migration.
+    const engine = new LcmContextEngine(deps, wrappedDb);
+    expect(engine.info.ownsCompaction).toBe(false);
+
+    // Another newer process upgrades the database before the first assemble().
+    db.exec(`
+      CREATE TABLE lcm_schema_version (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL,
+        binary_version TEXT NOT NULL,
+        upgraded_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO lcm_schema_version (id, version, binary_version)
+      VALUES (1, ${BINARY_SCHEMA_VERSION + 1}, '9.0.0');
+    `);
+
+    await expect(
+      engine.assemble({
+        sessionId: "deferred-session",
+        messages: [makeMessage({ role: "user", content: "hello" })],
+      }),
+    ).rejects.toThrow(LcmSchemaVersionError);
+
+    const tables = (
+      db
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(tables).toEqual(["lcm_schema_version"]);
   });
 });
 

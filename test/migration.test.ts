@@ -3,9 +3,14 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import packageJson from "../package.json" with { type: "json" };
 import { closeLcmConnection, getLcmConnection } from "../src/db/connection.js";
 import * as features from "../src/db/features.js";
-import { runLcmMigrations } from "../src/db/migration.js";
+import {
+  BINARY_SCHEMA_VERSION,
+  LcmSchemaVersionError,
+  runLcmMigrations,
+} from "../src/db/migration.js";
 import { buildMessageIdentityHash } from "../src/store/message-identity.js";
 
 const tempDirs: string[] = [];
@@ -1745,5 +1750,438 @@ describe("runLcmMigrations summary depth backfill", () => {
       { step_name: "repairContextItemOrdinals", algorithm_version: 1 },
       { step_name: "repairOpenClawMetadataIdentityState", algorithm_version: 2 },
     ]);
+  });
+});
+
+describe("runLcmMigrations lcm_schema_version pin (#581)", () => {
+  type SchemaVersionRow = {
+    id: number;
+    version: number;
+    binary_version: string;
+    upgraded_at: string;
+  };
+
+  it("records the schema version pin on a fresh install", () => {
+    const db = createTestDb("schema-version-fresh.db");
+
+    runLcmMigrations(db, { fts5Available: false });
+
+    const rows = db
+      .prepare(`SELECT id, version, binary_version, upgraded_at FROM lcm_schema_version`)
+      .all() as SchemaVersionRow[];
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.id).toBe(1);
+    expect(rows[0]?.version).toBe(BINARY_SCHEMA_VERSION);
+    expect(rows[0]?.binary_version).toBe(packageJson.version);
+    expect(rows[0]?.upgraded_at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+
+    // Enforce single-row CHECK (id = 1) invariant.
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO lcm_schema_version (id, version, binary_version) VALUES (2, 1, '0.0.0')`,
+        )
+        .run(),
+    ).toThrow();
+  });
+
+  it("upgrades a legacy pre-#581 database without lcm_schema_version and writes the pin row", () => {
+    const db = createTestDb("schema-version-legacy.db");
+    seedLegacySummaryGraph(db);
+
+    const beforeTable = db
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'lcm_schema_version'`,
+      )
+      .get();
+    expect(beforeTable).toBeUndefined();
+
+    runLcmMigrations(db, { fts5Available: false });
+
+    const pin = db
+      .prepare(`SELECT id, version, binary_version, upgraded_at FROM lcm_schema_version WHERE id = 1`)
+      .get() as SchemaVersionRow | undefined;
+
+    expect(pin).toBeDefined();
+    expect(pin?.id).toBe(1);
+    expect(pin?.version).toBe(BINARY_SCHEMA_VERSION);
+    expect(pin?.binary_version).toBe(packageJson.version);
+    expect(pin?.upgraded_at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+
+    // Existing legacy user data is preserved.
+    const messageRow = db
+      .prepare(`SELECT content FROM messages WHERE message_id = 1`)
+      .get() as { content: string } | undefined;
+    expect(messageRow?.content).toBe("hello");
+  });
+
+  it("upgrades from an older schema version and updates version, binary_version, and upgraded_at", () => {
+    const db = createTestDb("schema-version-upgrade.db");
+    runLcmMigrations(db, { fts5Available: false });
+
+    db.prepare(
+      `UPDATE lcm_schema_version
+       SET version = ?, binary_version = ?, upgraded_at = ?
+       WHERE id = 1`,
+    ).run(BINARY_SCHEMA_VERSION, "1.2.0", "2025-01-01 00:00:00");
+
+    const nextVersion = BINARY_SCHEMA_VERSION + 1;
+    runLcmMigrations(db, {
+      fts5Available: false,
+      binarySchemaVersion: nextVersion,
+      binaryVersion: "2.0.0",
+    });
+
+    const pin = db
+      .prepare(`SELECT id, version, binary_version, upgraded_at FROM lcm_schema_version WHERE id = 1`)
+      .get() as SchemaVersionRow;
+
+    expect(pin.id).toBe(1);
+    expect(pin.version).toBe(nextVersion);
+    expect(pin.binary_version).toBe("2.0.0");
+    expect(pin.upgraded_at).not.toBe("2025-01-01 00:00:00");
+    expect(pin.upgraded_at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  });
+
+  it("refuses downgrade against a newer DB schema with actionable error and zero DB mutations", () => {
+    const db = createTestDb("schema-version-downgrade.db");
+    // Minimal DB containing only lcm_schema_version at a future version and a
+    // sentinel table to verify zero DDL/DML mutations occur when refusing.
+    db.exec(`
+      CREATE TABLE lcm_schema_version (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL,
+        binary_version TEXT NOT NULL,
+        upgraded_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO lcm_schema_version (id, version, binary_version, upgraded_at)
+      VALUES (1, ${BINARY_SCHEMA_VERSION + 2}, '2.4.0', '2026-06-01 12:34:56');
+    `);
+
+    const execCalls: string[] = [];
+    const instrumentedDb = {
+      prepare(sql: string) {
+        return db.prepare(sql);
+      },
+      exec(sql: string) {
+        execCalls.push(sql.trim());
+        return db.exec(sql);
+      },
+    } as unknown as Parameters<typeof runLcmMigrations>[0];
+
+    let caughtError: unknown;
+    try {
+      runLcmMigrations(instrumentedDb, { fts5Available: false });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(LcmSchemaVersionError);
+    expect(caughtError).toBeInstanceOf(Error);
+    const message = (caughtError as Error).message;
+    expect(message).toContain(String(BINARY_SCHEMA_VERSION + 2));
+    expect(message).toContain("2.4.0");
+    expect(message).toContain(String(BINARY_SCHEMA_VERSION));
+    expect(message).toMatch(/upgrade/i);
+    expect(message).toMatch(/backup/i);
+
+    // Zero DDL/DML statements executed against the database.
+    expect(execCalls).toEqual([]);
+
+    // Database tables and pin row remain completely untouched.
+    const tables = (
+      db
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(tables).toEqual(["lcm_schema_version"]);
+
+    const pin = db
+      .prepare(`SELECT id, version, binary_version, upgraded_at FROM lcm_schema_version WHERE id = 1`)
+      .get() as SchemaVersionRow;
+    expect(pin).toEqual({
+      id: 1,
+      version: BINARY_SCHEMA_VERSION + 2,
+      binary_version: "2.4.0",
+      upgraded_at: "2026-06-01 12:34:56",
+    });
+  });
+
+  it("treats a same-version restart as a no-op on lcm_schema_version", () => {
+    const db = createTestDb("schema-version-same-version.db");
+    runLcmMigrations(db, { fts5Available: false });
+
+    db.prepare(
+      `UPDATE lcm_schema_version
+       SET binary_version = ?, upgraded_at = ?
+       WHERE id = 1`,
+    ).run("1.2.3", "2026-02-03 04:05:06");
+
+    runLcmMigrations(db, {
+      fts5Available: false,
+      binarySchemaVersion: BINARY_SCHEMA_VERSION,
+      binaryVersion: "1.9.9",
+    });
+
+    const pin = db
+      .prepare(`SELECT id, version, binary_version, upgraded_at FROM lcm_schema_version WHERE id = 1`)
+      .get() as SchemaVersionRow;
+
+    expect(pin).toEqual({
+      id: 1,
+      version: BINARY_SCHEMA_VERSION,
+      binary_version: "1.2.3",
+      upgraded_at: "2026-02-03 04:05:06",
+    });
+  });
+
+  it("does not bump lcm_schema_version when a migration step fails midway", () => {
+    const db = createTestDb("schema-version-failed-migration.db");
+    runLcmMigrations(db, { fts5Available: false });
+
+    db.prepare(
+      `UPDATE lcm_schema_version
+       SET version = ?, binary_version = ?, upgraded_at = ?
+       WHERE id = 1`,
+    ).run(BINARY_SCHEMA_VERSION, "1.2.0", "2026-03-04 05:06:07");
+
+    // Force a failure midway through the upgrade migration.
+    const failingDb = {
+      prepare(sql: string) {
+        if (sql.includes("PRAGMA table_info(large_files)")) {
+          throw new Error("simulated mid-migration failure");
+        }
+        return db.prepare(sql);
+      },
+      exec(sql: string) {
+        return db.exec(sql);
+      },
+    } as unknown as Parameters<typeof runLcmMigrations>[0];
+
+    expect(() =>
+      runLcmMigrations(failingDb, {
+        fts5Available: false,
+        binarySchemaVersion: BINARY_SCHEMA_VERSION + 1,
+        binaryVersion: "2.0.0",
+      }),
+    ).toThrow("simulated mid-migration failure");
+
+    const pin = db
+      .prepare(`SELECT id, version, binary_version, upgraded_at FROM lcm_schema_version WHERE id = 1`)
+      .get() as SchemaVersionRow;
+    expect(pin).toEqual({
+      id: 1,
+      version: BINARY_SCHEMA_VERSION,
+      binary_version: "1.2.0",
+      upgraded_at: "2026-03-04 05:06:07",
+    });
+  });
+
+  it.each([
+    { label: "zero", sqlValue: "0" },
+    { label: "negative integer", sqlValue: "-1" },
+    { label: "fractional float", sqlValue: "1.5" },
+    { label: "non-numeric text", sqlValue: "'corrupt'" },
+  ])("fails closed on malformed stored schema version ($label)", ({ sqlValue }) => {
+    const db = createTestDb(`schema-version-malformed-${sqlValue.replace(/[^a-z0-9]/gi, "_")}.db`);
+    db.exec(`
+      CREATE TABLE lcm_schema_version (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL,
+        binary_version TEXT NOT NULL,
+        upgraded_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO lcm_schema_version (id, version, binary_version)
+      VALUES (1, ${sqlValue}, '9.9.9');
+    `);
+
+    const execCalls: string[] = [];
+    const instrumentedDb = {
+      prepare(sql: string) {
+        return db.prepare(sql);
+      },
+      exec(sql: string) {
+        execCalls.push(sql.trim());
+        return db.exec(sql);
+      },
+    } as unknown as Parameters<typeof runLcmMigrations>[0];
+
+    expect(() => runLcmMigrations(instrumentedDb, { fts5Available: false })).toThrow(
+      LcmSchemaVersionError,
+    );
+    expect(execCalls).toEqual([]);
+  });
+
+  it("rejects invalid binarySchemaVersion option values before touching the DB", () => {
+    const db = createTestDb("schema-version-invalid-option.db");
+
+    for (const invalidVersion of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        runLcmMigrations(db, {
+          fts5Available: false,
+          binarySchemaVersion: invalidVersion,
+        }),
+      ).toThrow();
+    }
+
+    const tables = db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+      .all() as Array<{ name: string }>;
+    expect(tables).toEqual([]);
+  });
+
+  it("populates id = 1 pin when lcm_schema_version table exists but is empty", () => {
+    const db = createTestDb("schema-version-empty-table.db");
+    db.exec(`
+      CREATE TABLE lcm_schema_version (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL,
+        binary_version TEXT NOT NULL,
+        upgraded_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+
+    runLcmMigrations(db, { fts5Available: false });
+
+    const pin = db
+      .prepare(`SELECT id, version, binary_version, upgraded_at FROM lcm_schema_version WHERE id = 1`)
+      .get() as SchemaVersionRow | undefined;
+    expect(pin?.id).toBe(1);
+    expect(pin?.version).toBe(BINARY_SCHEMA_VERSION);
+    expect(pin?.binary_version).toBe(packageJson.version);
+  });
+
+  it("fails closed when lcm_schema_version has unexpected schema or non-id-1 rows", () => {
+    const dbUnexpectedRow = createTestDb("schema-version-wrong-id.db");
+    dbUnexpectedRow.exec(`
+      CREATE TABLE lcm_schema_version (
+        id INTEGER PRIMARY KEY,
+        version INTEGER NOT NULL,
+        binary_version TEXT NOT NULL,
+        upgraded_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO lcm_schema_version (id, version, binary_version)
+      VALUES (2, ${BINARY_SCHEMA_VERSION + 1}, '3.0.0');
+    `);
+    expect(() => runLcmMigrations(dbUnexpectedRow, { fts5Available: false })).toThrow(
+      LcmSchemaVersionError,
+    );
+
+    const dbBadSchema = createTestDb("schema-version-bad-columns.db");
+    dbBadSchema.exec(`
+      CREATE TABLE lcm_schema_version (
+        id INTEGER PRIMARY KEY,
+        schema_rev INTEGER NOT NULL
+      );
+    `);
+    expect(() => runLcmMigrations(dbBadSchema, { fts5Available: false })).toThrow(
+      LcmSchemaVersionError,
+    );
+  });
+
+  it("refuses downgrade cleanly when a newer DB adds extra additive columns to lcm_schema_version", () => {
+    const db = createTestDb("schema-version-extra-columns.db");
+    db.exec(`
+      CREATE TABLE lcm_schema_version (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL,
+        binary_version TEXT NOT NULL,
+        upgraded_at TEXT NOT NULL DEFAULT (datetime('now')),
+        notes TEXT,
+        min_reader_version INTEGER NOT NULL DEFAULT 2
+      );
+      INSERT INTO lcm_schema_version (id, version, binary_version, upgraded_at, notes, min_reader_version)
+      VALUES (1, ${BINARY_SCHEMA_VERSION + 1}, '2.5.0', '2026-07-01 00:00:00', 'additive future metadata', 2);
+    `);
+
+    const execCalls: string[] = [];
+    const instrumentedDb = {
+      prepare(sql: string) {
+        return db.prepare(sql);
+      },
+      exec(sql: string) {
+        execCalls.push(sql.trim());
+        return db.exec(sql);
+      },
+    } as unknown as Parameters<typeof runLcmMigrations>[0];
+
+    let caughtError: unknown;
+    try {
+      runLcmMigrations(instrumentedDb, { fts5Available: false });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(LcmSchemaVersionError);
+    const message = (caughtError as Error).message;
+    expect(message).toContain(String(BINARY_SCHEMA_VERSION + 1));
+    expect(message).toContain("2.5.0");
+    expect(message).toContain(String(BINARY_SCHEMA_VERSION));
+    expect(message).toMatch(/upgrade/i);
+    expect(execCalls).toEqual([]);
+
+    const tables = (
+      db
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(tables).toEqual(["lcm_schema_version"]);
+  });
+
+  it("does not misclassify transient SQLite busy or locked errors as LcmSchemaVersionError", () => {
+    const db = createTestDb("schema-version-sqlite-busy.db");
+    db.exec(`
+      CREATE TABLE lcm_schema_version (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL,
+        binary_version TEXT NOT NULL,
+        upgraded_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+
+    const busyError = Object.assign(new Error("database is locked"), { errcode: 5 });
+    const busySelectDb = {
+      prepare(sql: string) {
+        if (sql.includes("SELECT version, binary_version, upgraded_at FROM lcm_schema_version")) {
+          throw busyError;
+        }
+        return db.prepare(sql);
+      },
+      exec(sql: string) {
+        return db.exec(sql);
+      },
+    } as unknown as Parameters<typeof runLcmMigrations>[0];
+
+    let caughtSelectError: unknown;
+    try {
+      runLcmMigrations(busySelectDb, { fts5Available: false });
+    } catch (error) {
+      caughtSelectError = error;
+    }
+    expect(caughtSelectError).toBe(busyError);
+    expect(caughtSelectError).not.toBeInstanceOf(LcmSchemaVersionError);
+
+    const lockedError = Object.assign(new Error("database table is locked"), { errcode: 6 });
+    const lockedCountDb = {
+      prepare(sql: string) {
+        if (sql.includes("SELECT COUNT(*) AS count FROM lcm_schema_version")) {
+          throw lockedError;
+        }
+        return db.prepare(sql);
+      },
+      exec(sql: string) {
+        return db.exec(sql);
+      },
+    } as unknown as Parameters<typeof runLcmMigrations>[0];
+
+    let caughtCountError: unknown;
+    try {
+      runLcmMigrations(lockedCountDb, { fts5Available: false });
+    } catch (error) {
+      caughtCountError = error;
+    }
+    expect(caughtCountError).toBe(lockedError);
+    expect(caughtCountError).not.toBeInstanceOf(LcmSchemaVersionError);
   });
 });
