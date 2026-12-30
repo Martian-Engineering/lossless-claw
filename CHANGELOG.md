@@ -2,6 +2,8 @@
 
 ## 1.4.0
 
+<!-- release-rollback-version: 1.3.0 -->
+
 ### Minor Changes
 
 - [#1393](https://github.com/Martian-Engineering/lossless-claw/pull/1393) [`41d966a`](https://github.com/Martian-Engineering/lossless-claw/commit/41d966ae191aac8006f989a719ecf332da899f94) Thanks [@kotylevskiy](https://github.com/kotylevskiy)! - Add opt-in proactiveMidTurnCompaction for hosts that support compaction requests at settled tool boundaries. On OpenClaw 2026.12.12+, retries can reuse saved summaries of completed tool results without changing the transcript. The option is off by default.
