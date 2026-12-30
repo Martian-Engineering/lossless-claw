@@ -1619,9 +1619,17 @@ export async function createLcmSummarizeFromLegacyParams(params: {
       const model = candidate.model;
       const runtimeModelOverride = buildRuntimeModelOverride(candidate);
       const nextCandidate = index < resolvedCandidates.length - 1 ? resolvedCandidates[index + 1]! : undefined;
+      const isOllama = provider.trim().toLowerCase() === "ollama";
       const shouldRequestSummaryThinking =
-        params.deps.config.enableSummaryThinking !== false &&
-        provider.trim().toLowerCase() !== "ollama";
+        params.deps.config.enableSummaryThinking !== false && !isOllama;
+      // With no effort the host applies the model's default, which can leave
+      // thinking on, so an explicit opt-out is sent as "off" (#1160). Ollama
+      // keeps sending nothing (#944).
+      const summaryReasoningEffort = shouldRequestSummaryThinking
+        ? "low"
+        : isOllama
+          ? undefined
+          : "off";
       const runSummarizerCall = async (
         label: string,
         reasoning?: string,
@@ -1642,8 +1650,8 @@ export async function createLcmSummarizeFromLegacyParams(params: {
             },
           ],
           maxTokens: maxTokensOverride ?? initialMaxTokens,
-          ...(shouldRequestSummaryThinking
-            ? ({ reasoningIfSupported: "low" } as const)
+          ...(summaryReasoningEffort
+            ? { reasoningIfSupported: summaryReasoningEffort }
             : {}),
           ...(reasoning ? { reasoning } : {}),
         }), summarizerTimeoutMs, label);
@@ -1889,7 +1897,7 @@ export async function createLcmSummarizeFromLegacyParams(params: {
           isCondensed ? condensedTargetTokens : leafTargetTokens,
         );
         try {
-          const retryReasoning = shouldRequestSummaryThinking ? "low" : undefined;
+          const retryReasoning = summaryReasoningEffort;
           const retryResult = await attemptSummarizerCall("retry", retryReasoning, retryMaxTokens);
           const retryNormalized = normalizeCompletionSummary(retryResult.content);
           const retryEnvelopeNormalized = retryNormalized.summary
