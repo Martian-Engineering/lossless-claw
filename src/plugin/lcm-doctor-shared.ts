@@ -154,13 +154,12 @@ export function loadDoctorTargets(
            COALESCE(s.content, '') AS content,
            COALESCE(s.model, '') AS model,
            COALESCE(s.created_at, '') AS created_at,
-           COALESCE(spc.child_count, 0) AS child_count
+           (
+             SELECT COUNT(*)
+             FROM summary_parents sp
+             WHERE sp.summary_id = s.summary_id
+           ) AS child_count
          FROM summaries s
-         LEFT JOIN (
-           SELECT summary_id, COUNT(*) AS child_count
-           FROM summary_parents
-           GROUP BY summary_id
-         ) spc ON spc.summary_id = s.summary_id
          WHERE s.conversation_id = ?
            AND (
              INSTR(COALESCE(s.content, ''), ?) > 0
