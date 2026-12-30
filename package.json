@@ -98,5 +98,8 @@
   "homepage": "https://github.com/Martian-Engineering/lossless-claw#readme",
   "bugs": {
     "url": "https://github.com/Martian-Engineering/lossless-claw/issues"
+  },
+  "optionalDependencies": {
+    "longmemory": "^2.1.6"
   }
 }
