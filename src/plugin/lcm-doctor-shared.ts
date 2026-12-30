@@ -110,6 +110,16 @@ export function detectDoctorMarkerForRow(row: { content: string; model?: string 
 }
 
 /**
+ * Counts direct children per matched summary through the summary_parents
+ * primary-key index, so cost scales with matched rows, not the whole table.
+ */
+const DOCTOR_CHILD_COUNT_SQL = `(
+             SELECT COUNT(*)
+             FROM summary_parents sp
+             WHERE sp.summary_id = s.summary_id
+           ) AS child_count`;
+
+/**
  * Load doctor targets for one conversation or the whole DB.
  */
 export function loadDoctorTargets(
@@ -127,13 +137,8 @@ export function loadDoctorTargets(
            COALESCE(s.content, '') AS content,
            COALESCE(s.model, '') AS model,
            COALESCE(s.created_at, '') AS created_at,
-           COALESCE(spc.child_count, 0) AS child_count
+           ${DOCTOR_CHILD_COUNT_SQL}
          FROM summaries s
-         LEFT JOIN (
-           SELECT summary_id, COUNT(*) AS child_count
-           FROM summary_parents
-           GROUP BY summary_id
-         ) spc ON spc.summary_id = s.summary_id
          WHERE INSTR(COALESCE(s.content, ''), ?) > 0
             OR INSTR(COALESCE(s.content, ''), ?) > 0
             OR INSTR(COALESCE(s.content, ''), ?) > 0
@@ -154,13 +159,8 @@ export function loadDoctorTargets(
            COALESCE(s.content, '') AS content,
            COALESCE(s.model, '') AS model,
            COALESCE(s.created_at, '') AS created_at,
-           COALESCE(spc.child_count, 0) AS child_count
+           ${DOCTOR_CHILD_COUNT_SQL}
          FROM summaries s
-         LEFT JOIN (
-           SELECT summary_id, COUNT(*) AS child_count
-           FROM summary_parents
-           GROUP BY summary_id
-         ) spc ON spc.summary_id = s.summary_id
          WHERE s.conversation_id = ?
            AND (
              INSTR(COALESCE(s.content, ''), ?) > 0
