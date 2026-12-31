@@ -487,3 +487,111 @@ describe("stable bounded live window", () => {
     expect(large.serializedTokens).toBeLessThanOrEqual(12_000 * SERIALIZED_OUTPUT_CLAMP_SAFETY_RATIO);
   });
 });
+
+describe("oversized tool exchange displaced by the budget boundary", () => {
+  const tokenBudget = 10_000;
+  const user = (content: string) => ({ role: "user", content }) as AgentMessage;
+  const say = (content: string) => ({ role: "assistant", content }) as AgentMessage;
+  const call = (...calls: Array<[id: string, args: Record<string, unknown>]>) => ({
+    role: "assistant",
+    content: calls.map(([id, args]) => ({ type: "toolCall", id, name: "message", arguments: args })),
+  }) as AgentMessage;
+  const toolResult = (toolCallId: string, text: string) => ({
+    role: "toolResult", toolCallId, toolName: "message", content: [{ type: "text", text }],
+  }) as AgentMessage;
+  /** An inline attachment in tool-call arguments; the estimate counts it in full. */
+  const payload = (chars: number) => "QUJDREVGR0g0".repeat(Math.ceil(chars / 12));
+
+  /** An old call carries the payload; everything after it is small. */
+  function makeHistory(payloadChars = 90_000): AgentMessage[] {
+    return [
+      user("send the report"),
+      call(["call_send", { action: "send", buffer: payload(payloadChars) }]),
+      toolResult("call_send", "delivery failed"),
+      say("retrying with a file path"),
+      call(["call_retry", { action: "send", path: "/tmp/report.png" }]),
+      toolResult("call_retry", "sent"),
+      say("report sent"),
+      user("new question"),
+    ];
+  }
+
+  const paths = [
+    ["clamp", (messages: AgentMessage[], liveWindow?: LiveWindowState) =>
+      clampMessagesToSerializedBudget({ messages, tokenBudget, liveWindow }).messages],
+    ["degraded", (messages: AgentMessage[], liveWindow?: LiveWindowState) =>
+      buildDegradedLiveAssembleResult({
+        liveMessages: messages, tokenBudget, contextProjection: { mode: "thread_bootstrap" }, liveWindow,
+      }).messages],
+  ] as const;
+
+  it.each(paths)("evicts the whole exchange instead of recovering its call (%s)", (_name, bound) => {
+    const messages = makeHistory();
+    const original = structuredClone(messages);
+
+    // The call and its result go together; the initiating user still opens the turn.
+    expect(bound(messages)).toEqual([messages[0], ...messages.slice(3)]);
+    expect(messages).toEqual(original);
+  });
+
+  it.each(paths)("stays bounded with a fixed head as the conversation continues (%s)", (_name, bound) => {
+    const liveWindow: LiveWindowState = {};
+    const messages = makeHistory();
+    for (let turn = 0; turn < 5; turn += 1) {
+      const result = bound(messages, liveWindow);
+      expect(estimateSerializedMessagesTokens(result)).toBeLessThanOrEqual(tokenBudget);
+      expect(result).toEqual([messages[0], ...messages.slice(3)]);
+      messages.push(say(`answer ${turn}`), user(`follow-up ${turn}`));
+    }
+  });
+
+  it.each(paths)("evicts every result of a multi-call exchange (%s)", (_name, bound) => {
+    const messages = [
+      user("send both"),
+      call(["call_a", { buffer: payload(90_000) }], ["call_b", { path: "/tmp/b.png" }]),
+      toolResult("call_a", "failed"),
+      toolResult("call_b", "sent"),
+      say("one sent"),
+      user("ok"),
+    ];
+
+    expect(bound(messages)).toEqual(messages.slice(4));
+  });
+
+  it.each(paths)("keeps an exchange that may still be in flight (%s)", (_name, bound) => {
+    const newestResult = makeHistory().slice(0, 3);
+    const laterStep = makeHistory().slice(0, 6);
+
+    // Hiding a step before any later user turn could make the model repeat it.
+    expect(bound(newestResult)).toEqual(newestResult);
+    expect(bound(laterStep)).toEqual(laterStep);
+  });
+
+  it("still recovers a displaced call that fits the hard budget", () => {
+    const messages = makeHistory(18_000);
+    messages.push(say("filler ".repeat(2_750)), user("latest question"));
+    const target = tokenBudget * SERIALIZED_OUTPUT_CLAMP_SAFETY_RATIO;
+    expect(estimateSerializedMessagesTokens(messages.slice(2))).toBeLessThanOrEqual(target);
+    expect(estimateSerializedMessagesTokens(messages.slice(1))).toBeGreaterThan(target);
+    expect(estimateSerializedMessagesTokens(messages)).toBeLessThanOrEqual(tokenBudget);
+
+    const result = clampMessagesToSerializedBudget({ messages, tokenBudget });
+
+    expect(result.clamped).toBe(true);
+    expect(result.messages).toEqual(messages);
+  });
+
+  it("bounds the live fallback when stored coverage trails the oversized call", async () => {
+    const engine = createEngine();
+    const sessionId = "session-oversized-displaced-call";
+    const sessionKey = "agent:main:oversized-displaced-call";
+    const liveMessages = makeHistory();
+    await engine.ingest({ sessionId, sessionKey, message: liveMessages[6]! });
+    await engine.ingest({ sessionId, sessionKey, message: liveMessages[7]! });
+
+    const result = await engine.assemble({ sessionId, sessionKey, messages: liveMessages, tokenBudget });
+
+    expect(estimateSerializedMessagesTokens(result.messages)).toBeLessThanOrEqual(tokenBudget);
+    expect(result.messages).toEqual([liveMessages[0], ...liveMessages.slice(3)]);
+  });
+});

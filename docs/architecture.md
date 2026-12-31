@@ -114,6 +114,7 @@ The **condensed pass** merges summaries at the same depth into a higher-level su
 - Keeps the canonical summary projection when recovery reaches its target, including targets above the 75% degraded-context trigger. Foreground recovery finishes its own debt during preparation-only background work; an active debt drain retains ownership of its maintenance row
 - Logs reduction, target attainment, and the blocker. Protected-tail pressure, unavailable summarization, or exhausted work limits leave the bounded assembly fallback in place. Original messages, parts, and summary lineage remain persisted
 - The bounded live fallback keeps its window head fixed across tool-loop requests while the suffix from that head still fits the budget, so the provider prompt cache survives. When the head must move, the window is trimmed to 60% of the budget so the next move is several requests away
+- When the window boundary lands on the result of a tool call that would push the prompt over budget, the whole exchange is left out once a later user turn shows it is historical. An exchange that may still be in flight is kept intact
 
 **Full sweep (threshold, manual `/compact`, or overflow):**
 - Phase 1: Repeatedly runs leaf passes until no more eligible chunks

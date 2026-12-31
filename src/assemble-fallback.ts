@@ -157,6 +157,50 @@ function buildProviderValidSuffix(params: {
 }
 
 /**
+ * Provider-valid suffix that does not let pair recovery undo the budget trim.
+ *
+ * When the boundary lands on the result of an oversized call, recovery re-adds
+ * the call the trim just excluded, and later turns overflow the same way. If
+ * the recovered partners are what exceeds the budget, start after the exchange
+ * so it is evicted whole. Without a later user turn the exchange may still be
+ * in flight, so it stays intact.
+ */
+function buildBudgetedProviderValidSuffix(
+  params: Parameters<typeof buildProviderValidSuffix>[0] & { budgetTokens: number },
+): AgentMessage[] {
+  const { messages, retainedStartIndex, budgetTokens } = params;
+  const suffix = buildProviderValidSuffix(params);
+  const suffixTokens = estimateSerializedMessagesTokens(suffix);
+  if (suffixTokens <= budgetTokens) {
+    return suffix;
+  }
+
+  const toolPairIndexes = buildToolPairIndexesByAssembledIndex(messages);
+  const displacedIndexes = new Set<number>();
+  let nextStartIndex = retainedStartIndex;
+  for (; nextStartIndex < messages.length; nextStartIndex += 1) {
+    const displaced = [...(toolPairIndexes.get(nextStartIndex) ?? [])].filter(
+      (index) => index < retainedStartIndex,
+    );
+    if (displaced.length === 0) {
+      break;
+    }
+    displaced.forEach((index) => displacedIndexes.add(index));
+  }
+  const displacedTokens = estimateSerializedMessagesTokens(
+    [...displacedIndexes].map((index) => messages[index]!),
+  );
+  if (
+    nextStartIndex === retainedStartIndex ||
+    suffixTokens - displacedTokens > budgetTokens ||
+    !messages.slice(nextStartIndex).some((message) => message.role === "user")
+  ) {
+    return suffix;
+  }
+  return buildProviderValidSuffix({ ...params, retainedStartIndex: nextStartIndex });
+}
+
+/**
  * Suffix-trim live messages for prompt bounding, measured by serialized
  * (model-boundary) token estimate.
  *
@@ -276,7 +320,8 @@ export function selectLiveWindowStart(params: {
  * stored content omits (e.g. transcripts imported from a previous harness).
  * This clamp keeps the newest suffix that fits, expands retained tool calls
  * and results to complete pairing units, and re-seats their initiating user
- * turn. Incomplete leading tool turns are omitted even below budget. A single atomic turn can still
+ * turn. An older exchange whose recovered call would exceed the budget is evicted whole.
+ * Incomplete leading tool turns are omitted even below budget. A single atomic turn can still
  * exceed the target; returning it intact is safer than emitting an invalid
  * partial tool exchange.
  */
@@ -346,10 +391,11 @@ export function clampMessagesToSerializedBudget(params: {
       keptTokens += tokenCount;
     }
   }
-  const providerValidKept = buildProviderValidSuffix({
+  const providerValidKept = buildBudgetedProviderValidSuffix({
     messages,
     retainedStartIndex,
     preserveSubstantiveAssistantTail: params.preserveSubstantiveAssistantTail,
+    budgetTokens: triggerTokens,
   });
   const keptTokens = estimateSerializedMessagesTokens(providerValidKept);
 
@@ -422,10 +468,11 @@ export function buildDegradedLiveAssembleResult(params: {
     const trimmed = trimMessagesToBudget(liveTail, remainingBudget, prefillOptions);
     retainedStartIndex = liveTail.length - Math.max(trimmed.length, liveTail.length > 0 ? 1 : 0);
   }
-  const liveTailMessages = buildProviderValidSuffix({
+  const liveTailMessages = buildBudgetedProviderValidSuffix({
     messages: liveTail,
     retainedStartIndex,
     preserveSubstantiveAssistantTail: params.preserveSubstantiveAssistantTail,
+    budgetTokens: remainingBudget,
   });
   const messages = [...protectedPrefix, ...liveTailMessages];
   return {
