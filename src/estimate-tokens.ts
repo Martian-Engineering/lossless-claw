@@ -173,13 +173,150 @@ function projectProviderVisibleMessage(message: unknown): unknown {
 }
 
 /**
- * Memoized serialized estimates keyed by message object identity. assemble()
- * re-measures candidate outputs repeatedly while packing to budget; without
- * memoization a 400-message tool-heavy transcript costs ~O(n²) full
- * serializations per turn. Host-side in-place truncation of a cached message
- * leaves a stale (higher) estimate, which only errs toward safety.
+ * Memoized serialized estimates keyed by the rendered message content rather
+ * than object identity. assemble() re-measures candidate outputs repeatedly
+ * while packing to budget; without memoization a 400-message tool-heavy
+ * transcript costs ~O(n²) full serializations per turn.
+ *
+ * Hosts may rebuild message arrays between assemble passes, so value-identical
+ * messages arrive as fresh objects and an object-identity WeakMap misses on
+ * every pass. The content fingerprint below lets rebuilt-but-equal messages
+ * reuse their estimate, while any content change (including an in-place
+ * truncation) produces a new key and is re-measured. Both tables are bounded
+ * so memoization cannot grow without limit.
  */
-const serializedEstimateCache = new WeakMap<object, number>();
+const SERIALIZED_ESTIMATE_CACHE_MAX_ENTRIES = 8_000;
+// Bound the retained string references (not just the entry count) so the
+// interning table cannot pin an unbounded amount of transcript text.
+const SERIALIZED_ESTIMATE_STRING_MAX_ENTRIES = 32_000;
+const SERIALIZED_ESTIMATE_STRING_MAX_CHARS = 32_000_000;
+const FINGERPRINT_INLINE_STRING_MAX_CHARS = 64;
+const serializedEstimateCache = new Map<string, number>();
+const internedLongStringIds = new Map<string, number>();
+let internedLongStringChars = 0;
+let nextLongStringId = 1;
+
+/**
+ * Intern long string values to small ids so fingerprints do not copy message
+ * text. A rebuilt message usually reuses the same string instances, so the
+ * Map lookup is O(1) via V8's cached string hash. An evicted string is simply
+ * re-interned with a fresh id, which only causes a cache miss.
+ */
+function internLongString(value: string): number | null {
+  const existing = internedLongStringIds.get(value);
+  if (existing !== undefined) {
+    return existing;
+  }
+  if (value.length > SERIALIZED_ESTIMATE_STRING_MAX_CHARS) {
+    return null;
+  }
+  while (
+    internedLongStringIds.size > 0 &&
+    (internedLongStringIds.size >= SERIALIZED_ESTIMATE_STRING_MAX_ENTRIES ||
+      internedLongStringChars + value.length > SERIALIZED_ESTIMATE_STRING_MAX_CHARS)
+  ) {
+    const oldest = internedLongStringIds.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    internedLongStringIds.delete(oldest);
+    internedLongStringChars -= oldest.length;
+  }
+  const id = nextLongStringId;
+  nextLongStringId += 1;
+  internedLongStringIds.set(value, id);
+  internedLongStringChars += value.length;
+  return id;
+}
+
+/**
+ * Append a collision-free structural encoding of `value` to `parts`. Returns
+ * false when the value cannot be fingerprinted safely (cycles, bigints,
+ * toJSON hooks), in which case the estimate is computed without memoization.
+ */
+function appendFingerprint(value: unknown, parts: string[], stack: Set<object>): boolean {
+  if (value === null) {
+    parts.push("z;");
+    return true;
+  }
+  switch (typeof value) {
+    case "string": {
+      if (value.length <= FINGERPRINT_INLINE_STRING_MAX_CHARS) {
+        parts.push(`s${value.length}:${value};`);
+        return true;
+      }
+      const id = internLongString(value);
+      if (id === null) {
+        return false;
+      }
+      parts.push(`i${value.length}:${id};`);
+      return true;
+    }
+    case "number":
+      parts.push(Number.isFinite(value) ? `n${value};` : "nnull;");
+      return true;
+    case "boolean":
+      parts.push(value ? "b1;" : "b0;");
+      return true;
+    case "undefined":
+      parts.push("u;");
+      return true;
+    case "bigint":
+    case "symbol":
+    case "function":
+      return false;
+  }
+  const object = value as object;
+  if (stack.has(object) || typeof (object as { toJSON?: unknown }).toJSON === "function") {
+    return false;
+  }
+  stack.add(object);
+  let complete = true;
+  if (Array.isArray(object)) {
+    parts.push("[");
+    for (let index = 0; index < object.length; index += 1) {
+      if (index > 0) {
+        parts.push(",");
+      }
+      const item: unknown = object[index];
+      if (item === undefined || typeof item === "function" || typeof item === "symbol") {
+        parts.push("z;");
+      } else if (!appendFingerprint(item, parts, stack)) {
+        complete = false;
+        break;
+      }
+    }
+    parts.push("]");
+  } else {
+    parts.push("{");
+    for (const [key, nested] of Object.entries(object as Record<string, unknown>)) {
+      if (nested === undefined || typeof nested === "function" || typeof nested === "symbol") {
+        continue;
+      }
+      parts.push(`k${key.length}:${key}=`);
+      if (!appendFingerprint(nested, parts, stack)) {
+        complete = false;
+        break;
+      }
+    }
+    parts.push("}");
+  }
+  stack.delete(object);
+  return complete;
+}
+
+function buildEstimateCacheKey(rendered: unknown, completionOccupancy: number): string | null {
+  const parts: string[] = [];
+  try {
+    if (!appendFingerprint(rendered, parts, new Set())) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  parts.push(`o${completionOccupancy};`);
+  return parts.join("");
+}
 
 /** Estimate the host's version-1 user projection without mutating canonical content. */
 function projectUserContentForEstimate(message: unknown): unknown {
@@ -222,14 +359,18 @@ function projectUserContentForEstimate(message: unknown): unknown {
  * substituted with a fixed per-part cost so images do not dominate.
  */
 export function estimateSerializedMessageTokens(message: unknown): number {
-  const cacheable = typeof message === "object" && message !== null;
-  if (cacheable) {
-    const cached = serializedEstimateCache.get(message as object);
+  const rendered = projectProviderVisibleMessage(projectUserContentForEstimate(message));
+  const completionOccupancy = measuredCompletionOccupancy(message);
+  const cacheKey = buildEstimateCacheKey(rendered, completionOccupancy);
+  if (cacheKey !== null) {
+    const cached = serializedEstimateCache.get(cacheKey);
     if (cached !== undefined) {
+      // Refresh insertion order so recently used entries survive eviction.
+      serializedEstimateCache.delete(cacheKey);
+      serializedEstimateCache.set(cacheKey, cached);
       return cached;
     }
   }
-  const rendered = projectProviderVisibleMessage(projectUserContentForEstimate(message));
   let opaqueParts = 0;
   let serialized = "";
   try {
@@ -270,10 +411,16 @@ export function estimateSerializedMessageTokens(message: unknown): number {
   const estimate = Math.max(
     serializedEstimate,
     estimateToolResultBoundaryTokens(rendered),
-    measuredCompletionOccupancy(message),
+    completionOccupancy,
   );
-  if (cacheable) {
-    serializedEstimateCache.set(message as object, estimate);
+  if (cacheKey !== null) {
+    serializedEstimateCache.set(cacheKey, estimate);
+    if (serializedEstimateCache.size > SERIALIZED_ESTIMATE_CACHE_MAX_ENTRIES) {
+      const oldest = serializedEstimateCache.keys().next().value;
+      if (oldest !== undefined) {
+        serializedEstimateCache.delete(oldest);
+      }
+    }
   }
   return estimate;
 }
