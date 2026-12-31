@@ -123,7 +123,7 @@ import { appendUncoveredVolatileLiveInputsWithinBudget, isVolatileLiveInputMessa
 import { buildMessageParts, extractMessageContent, filterPersistableMessages, hasPersistableMessageRole, isDeclinedByPayloadStoragePolicy, toStoredMessage } from "./message-content.js";
 import { batchHasRawReplayIds, filterPersistedRawIdReplayBatch } from "./raw-id-replay-filter.js";
 import { PROMPT_RECALL_MAX_MESSAGES, PROMPT_RECALL_SEARCH_CANDIDATE_LIMIT, buildPromptRecallProjectionFingerprint, extractPromptRecallIdentifiers, extractPromptRecallSnippet, findPromptRecallIdentifierIndex, isPromptRecallEligibleRole, normalizePromptRecallCoverageText, normalizePromptRecallText, renderPromptRecallMessage } from "./prompt-recall.js";
-import { estimateAgentMessageTokens, extractRuntimePromptTokenCount } from "./token-accounting.js";
+import { estimateAgentMessageTokens, extractRuntimePromptTokenCount, terminalPromptTokens } from "./token-accounting.js";
 import { asRecord, formatDurationMs, resolvePositiveInteger } from "./value-utils.js";
 import { extractOpenClawSenderMetadata } from "./openclaw-sender-metadata.js";
 import { serializeCanonicalTurnPayload } from "./turn-advancement-hash.js";
@@ -2239,8 +2239,12 @@ export class LcmContextEngine implements ContextEngine {
     // tool-heavy context. Forced budget recovery scales its target into stored
     // units with the host's stored/observed ratio so a host that is still
     // overflowing cannot be answered with an under-target no-op.
+    // If only the measured prompt crossed the threshold, express the
+    // reduction in stored units. Never count fixed framing as stored debt.
+    const hostThresholdPressure = params.compactionTarget === "threshold" &&
+      decisionStoredTokens <= decision.threshold;
     const hostObservedStoredTargetTokens =
-      forcedBudgetRecovery &&
+      (forcedBudgetRecovery || hostThresholdPressure) &&
       promptFramingOwnedByHost &&
       observedTokens !== undefined &&
       observedTokens > forcedBudgetTargetTokens &&
@@ -2294,7 +2298,7 @@ export class LcmContextEngine implements ContextEngine {
       `[lcm] compact: decision conversation=${conversationId} ${sessionLabel} compactionTarget=${params.compactionTarget ?? "budget"} force=${forceCompaction} tokenBudget=${tokenBudget} targetTokens=${targetTokens} storedTokens=${decisionStoredTokens} currentTokens=${decision.currentTokens} observedTokens=${observedTokens ?? "none"} hostOwnsPromptFraming=${promptFramingOwnedByHost} projectedTokens=${decisionProjectedTokens ?? "none"} rawTokensOutsideTail=${decisionRawTokensOutsideTail ?? "none"} thresholdPressureTokens=${thresholdPressureTokens ?? "none"} observedRuntimeOverhead=${observedRuntimeOverhead} hostObservedStoredTargetTokens=${hostObservedStoredTargetTokens ?? "none"} shouldCompact=${shouldCompact}`,
     );
 
-    if (!forceCompaction && !decision.shouldCompact) {
+    if (!forceCompaction && !shouldCompact) {
       this.deps.log.info(
         `[lcm] compact: done conversation=${conversationId} ${sessionLabel} ok=true compacted=false reason=below_threshold tokensBefore=${decision.currentTokens} duration=${formatDurationMs(Date.now() - startedAt)}`,
       );
@@ -2312,9 +2316,10 @@ export class LcmContextEngine implements ContextEngine {
     // overflow counts can drive recovery even when persisted context is already small.
     const useSweep = manualCompactionRequested || params.compactionTarget === "threshold";
     if (useSweep) {
+      const stopAtTokens = hostObservedStoredTargetTokens ?? runtimeAdjustedSweepTargetTokens;
       const forceThresholdSweep =
         forceCompaction ||
-        runtimeAdjustedSweepTargetTokens !== undefined ||
+        stopAtTokens !== undefined ||
         projectedRawBacklogPressure;
       const isThresholdSweep = params.compactionTarget === "threshold";
       // Per-round helpers so the chain loop below can re-evaluate target
@@ -2337,7 +2342,7 @@ export class LcmContextEngine implements ContextEngine {
       ): boolean => {
         const projected = projectSweepTokensAfter(resolveSweepTokensAfter(result));
         return projected !== undefined
-          ? projected <= targetTokens
+          ? projected <= (hostObservedStoredTargetTokens ?? targetTokens)
           : isThresholdSweep
             ? false
             : !liveContextStillExceedsTarget;
@@ -2357,9 +2362,7 @@ export class LcmContextEngine implements ContextEngine {
           force: forceThresholdSweep,
           hardTrigger: false,
           summaryModel,
-          ...(runtimeAdjustedSweepTargetTokens !== undefined
-            ? { stopAtTokens: runtimeAdjustedSweepTargetTokens }
-            : {}),
+          ...(stopAtTokens !== undefined ? { stopAtTokens } : {}),
           ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
           onPassCommitted: () => params.onProgress?.(),
         });
@@ -3898,9 +3901,11 @@ export class LcmContextEngine implements ContextEngine {
       ).currentTokenCount,
     );
     const observedCurrentTokenCount = runtimePromptTokens ?? suppliedCurrentTokenCount;
-    const compactableObservedTokenCount = hostOwnsPromptFraming(params.runtimeSettings)
-      ? undefined
-      : observedCurrentTokenCount;
+    // A committed prompt includes host framing that consumes window space.
+    // Keep legacy afterTurn host estimates out of the stored threshold.
+    const thresholdTokens = params.phase === "commitTurn" || !hostOwnsPromptFraming(params.runtimeSettings)
+      ? observedCurrentTokenCount
+      : undefined;
     if (runtimePromptTokens !== undefined) {
       this.deps.log.debug(
         `[lcm] ${params.phase}: using runtime prompt token count currentTokenCount=${runtimePromptTokens}`,
@@ -4000,7 +4005,7 @@ export class LcmContextEngine implements ContextEngine {
       const thresholdDecision = await this.compaction.evaluate(
         conversation.conversationId,
         tokenBudget,
-        compactableObservedTokenCount,
+        thresholdTokens,
         {
           contextThreshold: resolvedContextThreshold.contextThreshold,
           ...(resolvedContextThreshold.freshTailCount !== undefined
@@ -4211,6 +4216,7 @@ export class LcmContextEngine implements ContextEngine {
     const runtimeLimits = asRecord(asRecord(params.runtimeSettings)?.limits);
     await this.evaluatePostTurnCompaction({
       phase: "commitTurn",
+      currentTokenCount: result.status === "committed" ? terminalPromptTokens(params.messages) : undefined,
       sessionId,
       sessionKey,
       tokenBudget: this.normalizeObservedTokenCount(runtimeLimits?.promptTokenBudget),

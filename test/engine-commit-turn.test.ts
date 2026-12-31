@@ -552,6 +552,34 @@ describe("LcmContextEngine commitTurn", () => {
     ).toEqual({ count: 0 });
   });
 
+  it.each([
+    { name: "normalized prompt including cache", usage: {
+      input: 190_000, cacheRead: 30_000, contextUsage: { state: "available", promptTokens: 225_308 },
+    }, expected: 225_308 },
+    { name: "legacy usage", usage: { input: 190_000, cacheRead: 30_000 }, expected: 220_000 },
+    { name: "runtime precedence", usage: { input: 225_308 }, runtime: 200_000, expected: 200_000 },
+    { name: "unavailable measurement", usage: { input: 225_308, contextUsage: { state: "unavailable" } } },
+    { name: "under threshold", usage: { input: 10_000 } },
+  ])("checks host prompt pressure on commit: $name", async ({ usage, runtime, expected }) => {
+    const engine = createEngineWithConfig({ contextThreshold: 0.75 });
+    const params = buildCommitTurnParams();
+    params.runtimeSettings = {
+      schemaVersion: 1, executionHost: { id: "openclaw-embedded", label: "OpenClaw" },
+      limits: { promptTokenBudget: 237_982 },
+    };
+    params.runtimeContext = runtime ? { currentTokenCount: runtime } : {};
+    Object.assign(params.messages[1], { usage });
+    await engine.commitTurn(params);
+    const conversation = await engine.getConversationStore().getConversationBySessionId(params.sessionId);
+    const debt = await engine.getCompactionMaintenanceStore()
+      .getConversationCompactionMaintenance(conversation!.conversationId);
+    if (expected) {
+      expect(debt).toMatchObject({ reason: "threshold", currentTokenCount: expected, tokenBudget: 237_982 });
+    } else {
+      expect(debt?.reason).not.toBe("threshold");
+    }
+  });
+
   it("records deferred compaction debt after a durable turn commit", async () => {
     const engine = createEngineWithConfig({
       proactiveThresholdCompactionMode: "inline",
