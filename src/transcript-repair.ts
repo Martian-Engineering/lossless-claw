@@ -325,6 +325,9 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
   const toolResultPositions = new Map<string, number>();
   const seenToolUseIds = new Set<string>();
   const movedToolResultIndexes = new Set<number>();
+  // Results that appear before their call. They are held back instead of being
+  // dropped so the call can still pair with them; unmatched ones are discarded.
+  const earlierResultsById = new Map<string, T>();
   let droppedDuplicateCount = 0;
   let droppedDuplicateAssistantToolUseCount = 0;
   let droppedTerminalAssistantToolUseCount = 0;
@@ -340,6 +343,19 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
         droppedDuplicateAssistantToolUseCount += 1;
       }
     }
+  };
+
+  const recordEarlierToolResult = (msg: T) => {
+    const id = extractToolResultId(msg);
+    if (id && !seenToolResultIds.has(id)) {
+      const existing = earlierResultsById.get(id);
+      if (shouldUseCandidateToolResult(existing, msg)) {
+        earlierResultsById.set(id, msg);
+      }
+    } else {
+      droppedOrphanCount += 1;
+    }
+    changed = true;
   };
 
   const pushToolResult = (msg: T) => {
@@ -378,8 +394,7 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
       if (role !== "toolResult") {
         out.push(msg);
       } else {
-        droppedOrphanCount += 1;
-        changed = true;
+        recordEarlierToolResult(msg);
       }
       continue;
     }
@@ -545,8 +560,7 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
       if (next.role !== "toolResult") {
         remainder.push(next);
       } else {
-        droppedOrphanCount += 1;
-        changed = true;
+        recordEarlierToolResult(next);
       }
     }
 
@@ -585,6 +599,13 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
         moved = true;
         changed = true;
       }
+      const earlier = earlierResultsById.get(call.id);
+      if (earlier && shouldUseCandidateToolResult(existing, earlier)) {
+        existing = earlier;
+        moved = true;
+        changed = true;
+      }
+      earlierResultsById.delete(call.id);
       if (existing) {
         pushToolResult(existing);
       } else {
@@ -603,6 +624,8 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
     }
     i = j - 1;
   }
+
+  droppedOrphanCount += earlierResultsById.size;
 
   if (droppedDuplicateAssistantToolUseCount > 0 && log) {
     log.warn(
