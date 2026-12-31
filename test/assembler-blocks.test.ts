@@ -772,6 +772,49 @@ describe("contentFromParts", () => {
     });
   });
 
+  it.each(["tool", "text"] as const)(
+    "preserves tool-call thoughtSignature on an ordinal-1 %s part",
+    (partType) => {
+      const toolCall = {
+        type: "toolCall",
+        id: "call-123",
+        name: "read",
+        arguments: { path: "SOUL.md" },
+        thoughtSignature: "opaque-google-signature",
+      };
+      const parts = [
+        makePart({
+          partType: "text",
+          textContent: "Reading the file.",
+          metadata: JSON.stringify({
+            originalRole: "assistant",
+            modelProvider: "google",
+            modelApi: "google-generative-ai",
+            modelId: "gemini-4-hydrogen",
+          }),
+        }),
+        makePart({
+          partId: "test-part-2",
+          partType,
+          ordinal: 1,
+          metadata: JSON.stringify({
+            originalRole: "assistant",
+            rawType: "toolCall",
+            raw: toolCall,
+          }),
+        }),
+      ];
+
+      expect(contentFromParts(parts, "assistant", "")).toEqual([
+        { type: "text", text: "Reading the file." },
+        toolCall,
+      ]);
+
+      const { thoughtSignature: _thoughtSignature, ...unsignedCall } = toolCall;
+      expect(contentFromParts(parts.slice(1), "assistant", "")).toEqual([unsignedCall]);
+    },
+  );
+
   it("drops legacy sentinel-only thinking block without identity", () => {
     const parts: MessagePartRecord[] = [
       {
