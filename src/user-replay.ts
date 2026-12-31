@@ -78,8 +78,12 @@ export function restoreRawUserReplay(
     for (let next = index! + 1; next < live.length; next++) {
       const carrier = live[next]!;
       const details = Reflect.get(carrier, "details");
-      if (carrier.role !== "custom" || Reflect.get(carrier, "customType") !== "openclaw.runtime-context" ||
-          !details || details.runtimeContextCarrier !== true || details.source !== "openclaw-runtime-context") break;
+      const customType = Reflect.get(carrier, "customType");
+      // OpenClaw appends a system-update carrier after the runtime context when
+      // the system prompt changes; dropping it rewrites the cached history.
+      const isRuntimeContext = customType === "openclaw.runtime-context" && !!details &&
+        details.runtimeContextCarrier === true && details.source === "openclaw-runtime-context";
+      if (carrier.role !== "custom" || !(isRuntimeContext || customType === "openclaw.system-update")) break;
       replay.push(carrier);
       carrierParents.set(carrier, restored);
     }
