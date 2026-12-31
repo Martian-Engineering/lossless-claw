@@ -7,6 +7,8 @@ import type {
 } from "../store/conversation-store.js";
 import type { SearchOutcome, SearchScanLimits } from "../store/search-scan.js";
 import type {
+  LargeFileSearchInput,
+  LargeFileSearchResult,
   SummarySearchExecutor,
   SummarySearchInput,
   SummarySearchResult,
@@ -35,7 +37,7 @@ export function resolveBundledSearchWorkerUrl(): URL | null {
 }
 
 /**
- * Runs message and summary searches on a dedicated worker thread with its own
+ * Runs message, summary, and large-file searches on a dedicated worker thread with its own
  * read-only connection. The worker starts lazily, is unref'd while idle, and
  * is replaced after a crash or a timed-out search.
  */
@@ -68,6 +70,10 @@ export class SearchWorkerClient implements MessageSearchExecutor, SummarySearchE
     return this.request({ kind: "summaries", input });
   }
 
+  searchLargeFiles(input: LargeFileSearchInput): Promise<SearchOutcome<LargeFileSearchResult>> {
+    return this.request({ kind: "files", input });
+  }
+
   /** Reject pending searches, stop the worker, and wait for every worker to exit. */
   async close(): Promise<void> {
     this.closed = true;
@@ -98,7 +104,11 @@ export class SearchWorkerClient implements MessageSearchExecutor, SummarySearchE
         if (!this.pending.delete(id)) {
           return;
         }
-        reject(new Error(`lcm search timed out after ${this.timeoutMs} ms`));
+        reject(
+          new Error(
+            `lcm search timed out after ${this.timeoutMs} ms; narrow the search, or remove wildcards such as .* from a regex`,
+          ),
+        );
         this.replaceWorker(worker, new Error("lcm search worker restarted after a timed-out search"));
       }, this.timeoutMs);
       this.pending.set(id, {

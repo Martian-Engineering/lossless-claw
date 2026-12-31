@@ -30,13 +30,24 @@ const storeOptions = {
 const conversationStore = new ConversationStore(db, storeOptions);
 const summaryStore = new SummaryStore(db, storeOptions);
 
-port.on("message", (request: SearchWorkerRequest) => {
+async function runSearch(request: SearchWorkerRequest) {
+  switch (request.kind) {
+    case "messages":
+      return conversationStore.searchMessagesInProcess(request.input);
+    case "summaries":
+      return summaryStore.searchSummariesInProcess(request.input);
+    case "files":
+      return {
+        results: await summaryStore.searchLargeFilesInProcess(request.input),
+        scanLimited: false,
+      };
+  }
+}
+
+port.on("message", async (request: SearchWorkerRequest) => {
   let response: SearchWorkerResponse;
   try {
-    const outcome = request.kind === "messages"
-      ? conversationStore.searchMessagesInProcess(request.input)
-      : summaryStore.searchSummariesInProcess(request.input);
-    response = { id: request.id, ok: true, outcome };
+    response = { id: request.id, ok: true, outcome: await runSearch(request) };
   } catch (error) {
     response = {
       id: request.id,

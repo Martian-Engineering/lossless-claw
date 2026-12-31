@@ -365,17 +365,22 @@ interface FileContentMatch {
 }
 
 function findRegexMatches(content: string, pattern: string, maxMatches: number): FileContentMatch[] {
-  const regex = compileSafeSearchRegex(pattern, "g");
-  if (!regex) {
+  const here = compileSafeSearchRegex(pattern, "y");
+  const later = compileSafeSearchRegex(pattern, "g");
+  if (!here || !later) {
     return [];
   }
   const matches: FileContentMatch[] = [];
-  let match;
-  while ((match = regex.exec(content)) !== null && matches.length < maxMatches) {
-    matches.push({ index: match.index, length: match[0].length, text: match[0] });
-    if (match.index === regex.lastIndex) {
-      regex.lastIndex++;
+  let from = 0;
+  while (matches.length < maxMatches) {
+    here.lastIndex = from;
+    later.lastIndex = from;
+    const match = here.exec(content) ?? later.exec(content);
+    if (!match) {
+      break;
     }
+    matches.push({ index: match.index, length: match[0].length, text: match[0] });
+    from = match.index + Math.max(match[0].length, 1);
   }
   return matches;
 }
@@ -475,9 +480,10 @@ function byteOffsetAt(content: string, index: number): number {
 
 // ── SummaryStore ──────────────────────────────────────────────────────────────
 
-/** Executes summary searches somewhere other than the store's own connection. */
+/** Executes summary and large-file searches somewhere other than the store's own connection. */
 export type SummarySearchExecutor = {
   searchSummaries(input: SummarySearchInput): Promise<SearchOutcome<SummarySearchResult>>;
+  searchLargeFiles(input: LargeFileSearchInput): Promise<SearchOutcome<LargeFileSearchResult>>;
 };
 
 export class SummaryStore {
@@ -497,7 +503,7 @@ export class SummaryStore {
     this.searchScanLimits = resolveSearchScanLimits(options?.searchScanLimits);
   }
 
-  /** Route searchSummaries through `executor`, or back in-process with null. */
+  /** Route summary and large-file searches through `executor`, or back in-process with null. */
   setSearchExecutor(executor: SummarySearchExecutor | null): void {
     this.searchExecutor = executor;
   }
@@ -1658,9 +1664,18 @@ export class SummaryStore {
   /**
    * Search the contents of persisted large files using regex or simple full-text
    * matching. Each file is read up to `maxBytesPerFile` (default 512KB) and only
-   * text-like MIME types are scanned.
+   * text-like MIME types are scanned. Delegates to the configured search
+   * executor when one is attached.
    */
   async searchLargeFiles(input: LargeFileSearchInput): Promise<LargeFileSearchResult[]> {
+    if (this.searchExecutor) {
+      return (await this.searchExecutor.searchLargeFiles(input)).results;
+    }
+    return this.searchLargeFilesInProcess(input);
+  }
+
+  /** Run a large-file search on this store's own connection and thread. */
+  async searchLargeFilesInProcess(input: LargeFileSearchInput): Promise<LargeFileSearchResult[]> {
     const limit = input.limit ?? 50;
     const requestedMaxBytes = input.maxBytesPerFile ?? DEFAULT_LARGE_FILE_SEARCH_MAX_BYTES;
     const maxBytesPerFile = Number.isFinite(requestedMaxBytes)
