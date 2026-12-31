@@ -10,6 +10,7 @@ import {
   canonicalizeOpenClawInboundMetadataIdentityContentBeforeHistoryRecap,
 } from "../openclaw-inbound-metadata.js";
 import { buildMessageIdentityHash } from "../store/message-identity.js";
+import { seedMessageFts } from "../store/message-fts-content.js";
 import { parseUtcTimestampOrNull } from "../store/parse-utc-timestamp.js";
 
 type MigrationLogger = {
@@ -62,7 +63,7 @@ type OpenClawMetadataIdentityRepairRow = {
 type FtsTableSpec = {
   tableName: string;
   createSql: string;
-  seedSql: string;
+  seed: (db: DatabaseSync) => void;
   expectedColumns: string[];
   staleSchemaPatterns?: string[];
 };
@@ -1238,7 +1239,7 @@ function ensureStandaloneFtsTable(db: DatabaseSync, spec: FtsTableSpec): void {
     db.exec(`DROP TABLE IF EXISTS ${quoteSqlIdentifier(shadowTableName)}`);
   }
   db.exec(spec.createSql);
-  db.exec(spec.seedSql);
+  spec.seed(db);
 }
 
 export function runLcmMigrations(
@@ -1804,14 +1805,12 @@ export function runLcmMigrations(
           createSql: `
             CREATE VIRTUAL TABLE messages_fts USING fts5(
               content,
+              sender,
               tokenize='porter unicode61'
             )
           `,
-          seedSql: `
-            INSERT INTO messages_fts(rowid, content)
-            SELECT message_id, content FROM messages
-          `,
-          expectedColumns: ["content"],
+          seed: seedMessageFts,
+          expectedColumns: ["content", "sender"],
           staleSchemaPatterns: ["content_rowid"],
         });
       });
@@ -1826,10 +1825,10 @@ export function runLcmMigrations(
               tokenize='porter unicode61'
             )
           `,
-          seedSql: `
+          seed: (db) => db.exec(`
             INSERT INTO summaries_fts(summary_id, content)
             SELECT summary_id, content FROM summaries
-          `,
+          `),
           expectedColumns: ["summary_id", "content"],
           staleSchemaPatterns: [
             "content_rowid='summary_id'",
@@ -1857,10 +1856,10 @@ export function runLcmMigrations(
                 tokenize='trigram'
               )
             `,
-            seedSql: `
+            seed: (db) => db.exec(`
               INSERT INTO summaries_fts_cjk(summary_id, content)
               SELECT summary_id, content FROM summaries
-            `,
+            `),
             expectedColumns: ["summary_id", "content"],
           });
         }

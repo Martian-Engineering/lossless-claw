@@ -12,7 +12,7 @@ import { buildMessageIdentityHash } from "./message-identity.js";
 import { parseUtcTimestamp, parseUtcTimestampOrNull } from "./parse-utc-timestamp.js";
 import { buildFtsOrderBy, type SearchSort } from "./full-text-sort.js";
 import { compileSafeSearchRegex } from "./search-regex.js";
-import { normalizeMessageContentForFullTextIndex } from "./message-fts-content.js";
+import { messageSenderName, normalizeMessageContentForFullTextIndex } from "./message-fts-content.js";
 import {
   resolveSearchScanLimits,
   type SearchOutcome,
@@ -228,6 +228,7 @@ export type MessageSearchResult = {
   messageId: MessageId;
   conversationId: ConversationId;
   role: MessageRole;
+  senderName?: string;
   snippet: string;
   createdAt: Date;
   rank?: number;
@@ -393,9 +394,14 @@ type MessageScanRow = {
   message_id: number;
   conversation_id: number;
   role: MessageRole;
+  openclaw_sender_metadata: string | null;
   content: string;
   created_at: string;
 };
+
+function searchSender(row: Pick<MessageScanRow, "role" | "openclaw_sender_metadata">) {
+  return messageSenderName(row.role, parseOpenClawSenderMetadata(row.openclaw_sender_metadata));
+}
 
 /** Executes message searches somewhere other than the store's own connection. */
 export type MessageSearchExecutor = {
@@ -822,8 +828,6 @@ export class ConversationStore {
 
     const messageId = this.runMessageInsert(prepared);
 
-    this.indexMessageForFullText(messageId, input.content);
-
     const row = this.db
       .prepare(
         `SELECT message_id, conversation_id, seq, role, content, token_count, created_at, large_content, transcript_entry_id, openclaw_sender_metadata
@@ -831,7 +835,9 @@ export class ConversationStore {
       )
       .get(messageId) as unknown as MessageRow;
 
-    return toMessageRecord(row);
+    const record = toMessageRecord(row);
+    this.indexMessageForFullText(record);
+    return record;
   }
 
   async createMessagesBulk(inputs: CreateMessageInput[]): Promise<MessageRecord[]> {
@@ -852,9 +858,10 @@ export class ConversationStore {
     const records: MessageRecord[] = [];
     for (const input of preparedInputs) {
       const messageId = this.runMessageInsert(input);
-      this.indexMessageForFullText(messageId, input.content);
       const row = selectStmt.get(messageId) as unknown as MessageRow;
-      records.push(toMessageRecord(row));
+      const record = toMessageRecord(row);
+      this.indexMessageForFullText(record);
+      records.push(record);
     }
 
     return records;
@@ -1116,6 +1123,11 @@ export class ConversationStore {
            WHERE message_id = ?`,
         )
         .run(transcriptEntryId, serializedSenderMetadata, messageId);
+      if (result.changes && serializedSenderMetadata && this.fts5Available) {
+        // COALESCE may have kept a different sender from the original envelope.
+        const record = this.readMessageById(messageId);
+        if (record) this.indexMessageForFullText(record);
+      }
       return result.changes > 0;
     } catch (error) {
       if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
@@ -1322,6 +1334,10 @@ export class ConversationStore {
   }
 
   async getMessageById(messageId: MessageId): Promise<MessageRecord | null> {
+    return this.readMessageById(messageId);
+  }
+
+  private readMessageById(messageId: MessageId): MessageRecord | null {
     const row = this.db
       .prepare(
         `SELECT message_id, conversation_id, seq, role, content, token_count, created_at, large_content, transcript_entry_id, openclaw_sender_metadata
@@ -1559,18 +1575,22 @@ export class ConversationStore {
     return this.searchRegex(input, limit);
   }
 
-  private indexMessageForFullText(messageId: MessageId, content: string): void {
+  private indexMessageForFullText(record: MessageRecord): void {
     if (!this.fts5Available) {
       return;
     }
-    const normalizedContent = normalizeMessageContentForFullTextIndex(content);
+    const normalizedContent = normalizeMessageContentForFullTextIndex(record.content);
     if (!normalizedContent) {
       return;
     }
     try {
       this.db
-        .prepare(`INSERT INTO messages_fts(rowid, content) VALUES (?, ?)`)
-        .run(messageId, normalizedContent);
+        .prepare(`INSERT OR REPLACE INTO messages_fts(rowid, content, sender) VALUES (?, ?, ?)`)
+        .run(
+          record.messageId,
+          normalizedContent,
+          messageSenderName(record.role, record.openClawSenderMetadata) ?? null,
+        );
     } catch {
       // Full-text indexing is optional. Message persistence must still succeed.
     }
@@ -1830,7 +1850,7 @@ export class ConversationStore {
       (
         this.db
           .prepare(
-            `SELECT message_id, conversation_id, role
+            `SELECT message_id, conversation_id, role, openclaw_sender_metadata
              FROM messages
              WHERE message_id IN (${placeholders})`,
           )
@@ -1838,6 +1858,7 @@ export class ConversationStore {
           message_id: number;
           conversation_id: number;
           role: MessageRole;
+          openclaw_sender_metadata: string | null;
         }>
       ).map((row) => [row.message_id, row]),
     );
@@ -1859,10 +1880,12 @@ export class ConversationStore {
       if (!detail) {
         continue;
       }
+      const senderName = searchSender(detail);
       results.push({
         messageId: row.message_id,
         conversationId: detail.conversation_id,
         role: detail.role,
+        ...(senderName ? { senderName } : {}),
         snippet: snippets.get(row.message_id) ?? "",
         createdAt: parseUtcTimestamp(row.created_at),
         rank: row.rank,
@@ -1886,25 +1909,31 @@ export class ConversationStore {
       input,
       this.searchScanLimits.likeMaxRows,
       (ids) => {
+        // Terms can span sender and content. Check the parsed name in JS so
+        // sender IDs and other JSON fields never participate in matching.
         const rows = this.db
           .prepare(
-            `SELECT message_id, conversation_id, role, content, created_at
+            `SELECT message_id, conversation_id, role, content, created_at, openclaw_sender_metadata
              FROM messages
              WHERE message_id IN (${ids.map(() => "?").join(", ")})
-               AND ${plan.where.join(" AND ")}`,
+               AND ((${plan.where.join(" AND ")})
+                    OR (role = 'user' AND openclaw_sender_metadata IS NOT NULL))`,
           )
           .all(...ids, ...plan.args) as unknown as MessageScanRow[];
         for (const row of orderRowsByIds(rows, ids)) {
           const normalizedContent =
             normalizeMessageContentForFullTextIndex(row.content) ?? row.content;
           const haystack = normalizedContent.toLowerCase();
-          if (!plan.terms.every((term) => haystack.includes(term))) {
+          const senderName = searchSender(row);
+          const sender = senderName?.toLowerCase();
+          if (!plan.terms.every((term) => haystack.includes(term) || sender?.includes(term))) {
             continue;
           }
           results.push({
             messageId: row.message_id,
             conversationId: row.conversation_id,
             role: row.role,
+            ...(senderName ? { senderName } : {}),
             snippet: createFallbackSnippet(normalizedContent, plan.terms),
             createdAt: parseUtcTimestamp(row.created_at),
             rank: 0,
@@ -1936,7 +1965,7 @@ export class ConversationStore {
       (ids) => {
         const rows = this.db
           .prepare(
-            `SELECT message_id, conversation_id, role, content, created_at
+            `SELECT message_id, conversation_id, role, content, created_at, openclaw_sender_metadata
              FROM messages
              WHERE message_id IN (${ids.map(() => "?").join(", ")})`,
           )
@@ -1946,10 +1975,12 @@ export class ConversationStore {
           if (!match) {
             continue;
           }
+          const senderName = searchSender(row);
           results.push({
             messageId: row.message_id,
             conversationId: row.conversation_id,
             role: row.role,
+            ...(senderName ? { senderName } : {}),
             snippet: match[0],
             createdAt: parseUtcTimestamp(row.created_at),
             rank: 0,

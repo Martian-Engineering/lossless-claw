@@ -1,3 +1,31 @@
+import type { DatabaseSync } from "node:sqlite";
+import {
+  parseOpenClawSenderMetadata,
+  type OpenClawSenderMetadata,
+} from "../openclaw-sender-metadata.js";
+
+export function messageSenderName(
+  role: string,
+  metadata: OpenClawSenderMetadata | null,
+): string | undefined {
+  if (role !== "user") return undefined;
+  return metadata?.senderName?.trim() || metadata?.senderUsername?.trim() || undefined;
+}
+
+/** Seed the same normalized content and sender on migration and doctor repair. */
+export function seedMessageFts(db: DatabaseSync): void {
+  const rows = db.prepare(
+    "SELECT message_id, role, content, openclaw_sender_metadata FROM messages ORDER BY message_id",
+  );
+  const insert = db.prepare("INSERT INTO messages_fts(rowid, content, sender) VALUES (?, ?, ?)");
+  for (const row of rows.iterate()) {
+    const content = normalizeMessageContentForFullTextIndex(row.content as string);
+    if (!content) continue;
+    const metadata = parseOpenClawSenderMetadata(row.openclaw_sender_metadata as string | null);
+    insert.run(row.message_id, content, messageSenderName(row.role as string, metadata) ?? null);
+  }
+}
+
 /** Normalize persisted message text before indexing it in the message FTS table. */
 export function normalizeMessageContentForFullTextIndex(content: string): string | null {
   if (typeof content !== "string") return null;

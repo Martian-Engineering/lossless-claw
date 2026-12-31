@@ -2,7 +2,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { getFileBackedDatabasePath } from "../db/connection.js";
 import { isIsolatedCronSessionKey } from "../session-patterns.js";
 import { DELIBERATE_ARCHIVE_CAUSES } from "../store/conversation-store.js";
-import { normalizeMessageContentForFullTextIndex } from "../store/message-fts-content.js";
+import { seedMessageFts } from "../store/message-fts-content.js";
 import type { ArchiveCause } from "../store/conversation-store.js";
 import { withDatabaseTransaction } from "../transaction-mutex.js";
 import { createLcmDatabaseBackup } from "./lcm-db-backup.js";
@@ -701,16 +701,7 @@ function clearSourceStateAndMarkTarget(db: DatabaseSync, group: SafeGroup): void
 function rebuildFtsTables(db: DatabaseSync): void {
   if (hasTable(db, "messages_fts")) {
     db.exec(`DELETE FROM messages_fts`);
-    const rows = db
-      .prepare(`SELECT message_id, content FROM messages ORDER BY message_id ASC`)
-      .all() as Array<{ message_id: number; content: string }>;
-    const insertMessageFts = db.prepare(`INSERT INTO messages_fts(rowid, content) VALUES (?, ?)`);
-    for (const row of rows) {
-      const normalizedContent = normalizeMessageContentForFullTextIndex(row.content);
-      if (normalizedContent) {
-        insertMessageFts.run(row.message_id, normalizedContent);
-      }
-    }
+    seedMessageFts(db);
   }
   if (hasTable(db, "summaries_fts")) {
     db.exec(`DELETE FROM summaries_fts`);
