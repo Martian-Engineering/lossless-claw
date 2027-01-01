@@ -246,6 +246,15 @@ Why it matters:
 - On hitting the cap the sweep stops cleanly and returns the partial result; the next sweep resumes the remaining work.
 - Bounds how long a sweep can run on the turn-critical path (the `assemble()` deferred-debt drain).
 
+### `maxBackgroundSteps`
+
+Optional positive integer. Omit to share `maxSweepIterations` (default `12`).
+
+- Applies only to host-approved background maintenance with a cancellation signal. The plugin still requires OpenClaw 2026.9.2 or newer; foreground preemption is available from 2026.12.1.
+- With `maxSweepIterations: 1` and `maxBackgroundSteps: 4`, a new pending batch can plan once and prepare up to three summaries without raising foreground or full-sweep limits. Threshold debt permits a final model-free publication check. Below threshold no publication occurs.
+- `sweepDeadlineMs` limits starting new work; in-flight work can finish later. A step may involve more than one provider attempt. Spend limits and cooldowns still apply. A larger value can cost more.
+- No independent timer: unfinished work needs another host admission. Without a signal the shared limit applies. Emergency foreground preparation is not disabled.
+
 ### `sweepDeadlineMs`
 
 Wall-clock budget for a single full sweep, in milliseconds. Default `120000`.
@@ -548,6 +557,14 @@ See high-impact settings above.
 Env override:
 
 - `LCM_MAX_SWEEP_ITERATIONS`
+
+### `maxBackgroundSteps`
+
+See high-impact settings above.
+
+Env override:
+
+- `LCM_MAX_BACKGROUND_STEPS`
 
 ### `sweepDeadlineMs`
 

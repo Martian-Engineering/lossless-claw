@@ -127,6 +127,8 @@ export type LcmConfig = {
   summaryPrefixTargetTokens?: number;
   /** Hard cap on per-pass iterations within a single full sweep (default 12). */
   maxSweepIterations: number;
+  /** Optional preparation limit for cancellable, host-owned background maintenance. */
+  maxBackgroundSteps?: number;
   /** Wall-clock budget for a single full sweep, in milliseconds (default 120000). */
   sweepDeadlineMs: number;
   /** Wall-clock budget for a whole compactUntilUnder run, in milliseconds (default 300000). */
@@ -729,6 +731,9 @@ export function resolveLcmConfigWithDiagnostics(
       leafChunkTokens: resolvedLeafChunkTokens,
       summaryPrefixTargetTokens: resolvedSummaryPrefixTargetTokens,
       maxSweepIterations: resolvedMaxSweepIterations,
+      maxBackgroundSteps:
+        toStrictPositiveInteger(toNumber(env.LCM_MAX_BACKGROUND_STEPS))
+          ?? toStrictPositiveInteger(toNumber(pc.maxBackgroundSteps)),
       sweepDeadlineMs: resolvedSweepDeadlineMs,
       compactUntilUnderDeadlineMs: resolvedCompactUntilUnderDeadlineMs,
       bootstrapMaxTokens: resolvedBootstrapMaxTokens,

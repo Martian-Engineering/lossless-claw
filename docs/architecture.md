@@ -101,6 +101,7 @@ The **condensed pass** merges summaries at the same depth into a higher-level su
 - Partial publication preserves uncovered context and the protected fresh tail. Pending suffixes retain their prepared content; unfinished parents read promoted children from canonical summaries. The batch stays active until its remaining preparation and publication finish
 - Background preparation returns its full promise to the host and uses that maintenance call's LLM capability. Turn hooks only record data-only requests; no detached timers inherit a completed turn's async scope
 - Each maintenance invocation runs one bounded pass. Unfinished nodes and threshold debt resume on a later pass. Model calls do not hold the foreground ingestion queue; publication still uses the session lock
+- With `maxBackgroundSteps` and a host cancellation signal, pending planning and preparation have a separate step budget. The pass yields to the host between steps, checks session ownership and the shared start deadline, and may finish with one model-free ready-prefix publication for threshold debt. No signal, timer or model capability is queued
 - Host lifecycle rejection is not a provider failure: a closed async work scope leaves work retryable instead of producing a deterministic fallback summary
 - In inline mode, runs a full sweep before `afterTurn()` completes
 

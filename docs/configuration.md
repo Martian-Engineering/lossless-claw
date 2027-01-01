@@ -161,6 +161,7 @@ host policy.
   "leafChunkTokens": 20000,
   "summaryPrefixTargetTokens": 20000,
   "maxSweepIterations": 12,
+  "maxBackgroundSteps": 12,
   "sweepDeadlineMs": 120000,
   "compactUntilUnderDeadlineMs": 300000,
   "bootstrapMaxTokens": 6000,
@@ -330,6 +331,7 @@ The Settings editor displays fixed defaults from the plugin manifest. Automatic 
 | `leafChunkTokens` | `integer` | `20000` | `LCM_LEAF_CHUNK_TOKENS` | Maximum source-token budget for a leaf compaction chunk. Larger chunks reduce sweep frequency at the cost of slower individual summary calls. |
 | `summaryPrefixTargetTokens` | `integer` | derived | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | Optional target for summarized-prefix tokens after a full sweep. If unset, Lossless derives `max(condensedTargetTokens, min(leafChunkTokens, floor(contextThreshold * tokenBudget * 0.5)))`. |
 | `maxSweepIterations` | `integer` | `12` | `LCM_MAX_SWEEP_ITERATIONS` | Hard cap on summarizer passes within a single full sweep. On hitting the cap the sweep stops cleanly and returns the partial result; bounds how long a sweep can run on the turn-critical path. |
+| `maxBackgroundSteps` | `integer` | unset (uses `maxSweepIterations`) | `LCM_MAX_BACKGROUND_STEPS` | Optional planning and preparation limit per cancellable, host-approved background maintenance pass. Does not raise foreground or full-sweep limits. Increasing it can increase model spend. |
 | `sweepDeadlineMs` | `integer` | `120000` | `LCM_SWEEP_DEADLINE_MS` | Wall-clock budget for a single full sweep, in milliseconds. When exceeded the sweep stops before starting another pass, so a slow or rate-limited summarizer cannot hang the agent turn. |
 | `compactUntilUnderDeadlineMs` | `integer` | `300000` | `LCM_COMPACT_UNTIL_UNDER_DEADLINE_MS` | Wall-clock budget for a whole `compactUntilUnder` operation, in milliseconds. `compactUntilUnder` runs up to `maxRounds` sweeps; without this the worst case is `maxRounds × sweepDeadlineMs` (~20 min at the defaults). The deadline is shared into each round's sweep and checked before the next round. |
 | `bootstrapMaxTokens` | `integer` | `max(6000, floor(leafChunkTokens * 0.3))` | `LCM_BOOTSTRAP_MAX_TOKENS` | Maximum parent-history tokens imported when a new LCM conversation bootstraps. |
@@ -430,6 +432,12 @@ To tell that case apart from "the ranges did not cover this model", threshold se
 Full sweeps first run leaf passes until there are no more eligible raw-message chunks outside the fresh tail. Condensation is then driven by summarized-prefix pressure: the routine condensation phase obeys `sweepMaxDepth`, and if the summarized prefix still exceeds `summaryPrefixTargetTokens`, a pressure phase may use `condensedMinFanoutHard` and condense deeper. Total context pressure starts the sweep, but does not by itself force deeper condensation once the raw prefix has been summarized.
 
 A single sweep is bounded by both `maxSweepIterations` (a hard cap on summarizer passes) and `sweepDeadlineMs` (a wall-clock budget). When either limit is reached the sweep stops before starting another pass and returns the consistent partial result built so far, logging a `compactFullSweep stopped at …` warning. This keeps a slow or rate-limited summarizer from hanging the agent turn — remaining context pressure is picked up by the next sweep.
+
+For a small foreground limit and more background progress, try `maxSweepIterations: 1` with `maxBackgroundSteps: 4`. A new pending batch uses one step to plan, leaving up to three steps to prepare summaries. When threshold debt exists, a final ready-only check can publish a validated prefix without another model call. Below threshold, preparation stays hidden. Unlike step counts, provider call counts can include retries and fallback attempts. Existing spend limits and cooldowns still apply.
+
+The override requires a host-approved background `maintain()` call with an abort signal. OpenClaw supports maintenance cancellation since [2026.8.1](https://github.com/openclaw/openclaw/blob/v2026.8.1/src/context-engine/types.ts); [2026.12.1](https://github.com/openclaw/openclaw/blob/v2026.12.1/src/context-engine/types.ts) added foreground preemption. The plugin minimum remains 2026.9.2. Without a signal or with the option omitted, the existing shared limit applies. No timer or independent worker runs. Progress depends on the host admitting maintenance.
+
+With the override active, `sweepDeadlineMs` is also a **start deadline** for pending work, measured from maintenance entry. A call or publication already in progress can finish later. Cancellation, a busy session or a newer request can stop the pass earlier. Remaining work resumes on a later admission. This option does not change inline, manual, overflow or legacy full-sweep limits, and does not disable emergency foreground preparation.
 
 Overflow recovery (`compactUntilUnder`) runs up to `maxRounds` sweeps to drive context under a target. Because every sweep re-arms its own `sweepDeadlineMs`, the whole operation is separately bounded by `compactUntilUnderDeadlineMs` (default 300000): the operation deadline is shared into each round's sweep — a sweep stops at whichever deadline is sooner — and is also checked before starting the next round. On hitting it, `compactUntilUnder` returns the consistent partial result and logs a `compactUntilUnder stopped at …` warning, so the worst case is the operation budget rather than `maxRounds × sweepDeadlineMs`.
 
