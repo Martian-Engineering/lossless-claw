@@ -2,6 +2,21 @@ import { describe, expect, it } from "vitest";
 import { sanitizeToolUseResultPairing } from "../src/transcript-repair.js";
 
 describe("sanitizeToolUseResultPairing", () => {
+  it("does not rescan all later results for each tool turn", () => {
+    let reads = 0;
+    const turns = 256;
+    const messages = Array.from({ length: turns }, (_, index) => {
+      const id = `call-${index}`;
+      return [
+        { role: "assistant", content: [{ type: "toolCall", id, name: "inspect" }] },
+        { role: "toolResult", get toolCallId() { reads++; return id; }, content: "ok" },
+      ];
+    }).flat();
+    const result = sanitizeToolUseResultPairing(messages);
+    expect(reads).toBeLessThan(turns * 16);
+    expect(result).toEqual(messages);
+  });
+
   it("moves OpenAI reasoning blocks before function_call blocks", () => {
     const repaired = sanitizeToolUseResultPairing([
       {

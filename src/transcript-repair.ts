@@ -211,7 +211,7 @@ function isEmptyAfterToolUseDrop(content: unknown): boolean {
 function filterAssistantToolUseBlocks<T extends AgentMessageLike>(
   msg: T,
   seenToolUseIds: Set<string>,
-  options: { dropAll?: boolean; record?: boolean } = {}
+  options: { dropAll?: boolean; record?: boolean; previouslySeen?: ReadonlySet<string> } = {}
 ): { message: T; dropped: DroppedToolUse[] } {
   const { dropAll = false, record = true } = options;
   const content = msg.content;
@@ -232,7 +232,7 @@ function filterAssistantToolUseBlocks<T extends AgentMessageLike>(
       const isToolUse =
         !!id && typeof rec.type === "string" && TOOL_CALL_TYPES.has(rec.type);
       if (isToolUse && id) {
-        if (dropAll || seenToolUseIds.has(id)) {
+        if (dropAll || seenToolUseIds.has(id) || options.previouslySeen?.has(id)) {
           dropped.push({
             id,
             name: typeof rec.name === "string" ? rec.name : undefined,
@@ -331,6 +331,20 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
   let droppedOrphanCount = 0;
   let moved = false;
   let changed = false;
+
+  // Delayed real results can supersede synthetic repairs across later turns.
+  // Index their positions once instead of scanning the entire remaining
+  // transcript for each assistant turn. Span ownership is still decided below.
+  const resultIndexes = new Map<string, number[]>();
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    if (message?.role !== "toolResult") continue;
+    const id = extractToolResultId(message);
+    if (!id) continue;
+    const indexes = resultIndexes.get(id);
+    if (indexes) indexes.push(index);
+    else resultIndexes.set(id, [index]);
+  }
 
   const recordAssistantToolUseDrops = (dropped: DroppedToolUse[]) => {
     for (const drop of dropped) {
@@ -443,20 +457,19 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
       if (nextRole === "assistant") {
         const normalizedNext = normalizeAssistantReasoningBlocks(next);
         const nextTerminal = getTerminalStopReason(normalizedNext) !== null;
+        // A preview can read the growing history, but must record new IDs
+        // only in its own small set. Copying the history here is quadratic.
+        const lookaheadToolUseIds = new Set<string>();
         const preview = filterAssistantToolUseBlocks(
           normalizedNext,
-          new Set(seenToolUseIds),
-          nextTerminal ? { dropAll: true, record: false } : {}
+          lookaheadToolUseIds,
+          { dropAll: nextTerminal, previouslySeen: seenToolUseIds }
         );
         const nextToolCalls = nextTerminal
           ? []
           : extractToolCallsFromAssistant(preview.message);
         if (nextToolCalls.length > 0) {
           if (preview.dropped.length > 0) {
-            const lookaheadToolUseIds = new Set(seenToolUseIds);
-            for (const call of nextToolCalls) {
-              lookaheadToolUseIds.add(call.id);
-            }
             // The next assistant may mix stale duplicate calls from this span
             // with new calls. Keep that assistant for its own pass, but look
             // past it for delayed results that still belong to the current span.
@@ -475,7 +488,7 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
                 const candidatePreview = filterAssistantToolUseBlocks(
                   normalizedCandidate,
                   new Set(lookaheadToolUseIds),
-                  candidateTerminal ? { dropAll: true, record: false } : {}
+                  { dropAll: candidateTerminal, previouslySeen: seenToolUseIds }
                 );
                 const candidateToolCalls = candidateTerminal
                   ? []
@@ -551,21 +564,15 @@ export function sanitizeToolUseResultPairing<T extends AgentMessageLike>(
     }
 
     const laterResultsById = new Map<string, { message: T; index: number }>();
-    for (let k = j + 1; k < messages.length; k += 1) {
-      if (movedToolResultIndexes.has(k)) {
-        continue;
-      }
-      const candidate = messages[k];
-      if (!candidate || typeof candidate !== "object" || candidate.role !== "toolResult") {
-        continue;
-      }
-      const id = extractToolResultId(candidate);
-      if (!id || !toolCallIds.has(id) || seenToolResultIds.has(id)) {
-        continue;
-      }
-      const existing = laterResultsById.get(id);
-      if (shouldUseCandidateToolResult(existing?.message, candidate)) {
-        laterResultsById.set(id, { message: candidate, index: k });
+    for (const id of toolCallIds) {
+      if (seenToolResultIds.has(id)) continue;
+      for (const index of resultIndexes.get(id) ?? []) {
+        if (index <= j || movedToolResultIndexes.has(index)) continue;
+        const candidate = messages[index];
+        const existing = laterResultsById.get(id);
+        if (shouldUseCandidateToolResult(existing?.message, candidate)) {
+          laterResultsById.set(id, { message: candidate, index });
+        }
       }
     }
 
