@@ -55,13 +55,13 @@ The native OpenClaw command surface provides in-session operations:
 
 - `/lossless` shows version, enablement/selection state, DB path and size, summary counts, and summary-health status
 - `/lossless backup` creates a timestamped backup of the current LCM SQLite database
-- `/lossless doctor` scans for broken or truncated summaries
+- `/lossless doctor` scans for broken or truncated summaries, warns about [SQLite WAL-reset risk](https://sqlite.org/wal.html#the_wal_reset_bug), and checks installed FTS5 indexes on a fresh read-only connection. Missing or unavailable indexes are reported as unverified. No automatic rebuild runs.
 - `/lossless doctor maintenance` reports active actionable compaction debt separately from inactive historical debt, grouped by reason, without writing
 - `/lossless doctor apply maintenance <conversation-id> confirm-inactive` administratively closes one eligible inactive debt row after creating a SQLite backup
 - `/lossless doctor apply` repairs broken summaries in the current conversation after the normal safety preflight
 - `/lossless doctor apply <conversation-id> confirm-offline` repairs a specific conversation after its active channel path has been paused or moved away; targeted repair is restricted to authorized OpenClaw command senders and always requires the explicit offline confirmation
 - `/lossless doctor clean` shows read-only high-confidence junk diagnostics for archived subagents and cron sessions under every configured OpenClaw agent id, plus NULL-key orphaned subagent runs
-- `/lossless status` shows plugin, conversation, and maintenance state including deferred compaction debt
+- `/lossless status` shows the linked SQLite version and journal mode, plugin, conversation, and maintenance state including deferred compaction debt
 - `/lcm` is the shorter alias for `/lossless`
 
 Supported native command examples:

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentMessage, OpenClawPluginApi } from "../src/openclaw-bridge.js";
 import lcmPlugin from "../index.js";
+import * as sqlite from "../src/db/sqlite-info.js";
 import * as connectionModule from "../src/db/connection.js";
 import { closeLcmConnection } from "../src/db/connection.js";
 import { LcmContextEngine } from "../src/engine.js";
@@ -1269,6 +1270,24 @@ describe("lcm plugin registration", () => {
     expect(infoLog).toHaveBeenCalledWith(
       "[lcm] Compaction summarization model: openai-codex/gpt-5.4 (override)",
     );
+  });
+
+  it("warns once about an affected SQLite runtime across two databases", () => {
+    const warning = "SQLite WAL-reset warning";
+    const info = vi.spyOn(sqlite, "sqliteInfo").mockReturnValue({ version: "3.51.2", mode: "wal", warning });
+    try {
+      dbPaths.add(join(defaultStateDir, "first.db"));
+      dbPaths.add(join(defaultStateDir, "second.db"));
+      const first = buildApi({ enabled: true, dbPath: join(defaultStateDir, "first.db") });
+      const second = buildApi({ enabled: true, dbPath: join(defaultStateDir, "second.db") });
+      lcmPlugin.register(first.api);
+      lcmPlugin.register(second.api);
+      expect(info).toHaveBeenCalledTimes(2);
+      const warnings = [...first.warnLog.mock.calls, ...second.warnLog.mock.calls];
+      expect(warnings.filter(([line]) => line.includes(warning))).toHaveLength(1);
+    } finally {
+      info.mockRestore();
+    }
   });
 
   it("dedupes startup banner logs across repeated registration and engine construction", () => {

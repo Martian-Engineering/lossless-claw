@@ -278,6 +278,19 @@ describe("lcm command", () => {
     tempDirs.clear();
   });
 
+  it.each(["3.51.2", "3.51.3"])("reports SQLite %s and checks FTS separately from summary repair", async (version) => {
+    const fixture = createCommandFixture();
+    tempDirs.add(fixture.tempDir);
+    dbPaths.add(fixture.dbPath);
+    fixture.db.function("sqlite_version", () => version);
+    const status = await fixture.command.handler(createCommandContext("status"));
+    expect(status.text).toContain(`sqlite: ${version} (journal_mode=wal)`);
+    const doctor = await fixture.command.handler(createCommandContext("doctor"));
+    expect(doctor.text).toContain("messages_fts: ok");
+    expect(doctor.text?.includes("WAL-reset")).toBe(version === "3.51.2");
+    expect(doctor.text).toContain(`SQLite issues: ${version === "3.51.2" ? 1 : 0}`);
+  });
+
   it("reports compact global status and help hints", async () => {
     const fixture = createCommandFixture();
     tempDirs.add(fixture.tempDir);

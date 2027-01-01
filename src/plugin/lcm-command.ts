@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { sqliteInfo } from "../db/sqlite-info.js";
 import { DatabaseSync } from "node:sqlite";
 import packageJson from "../../package.json" with { type: "json" };
 import { formatTimestamp } from "../compaction.js";
@@ -1553,6 +1554,7 @@ async function buildStatusText(params: {
   config: LcmConfig;
   openClawConfig?: unknown;
 }): Promise<string> {
+  const sqlite = sqliteInfo(params.db);
   const status = getLcmStatusStats(params.db);
   const doctor = getDoctorSummaryStats(params.db);
   const rolloverSplits = scanRolloverSplits(params.db);
@@ -1579,6 +1581,7 @@ async function buildStatusText(params: {
       buildStatLine("selected", `${formatBoolean(selected)}${slot ? ` (slot=${slot})` : " (slot=unset)"}`),
       buildStatLine("db path", params.config.databasePath),
       buildStatLine("db size", dbSize),
+      buildStatLine("sqlite", `${sqlite.version} (journal_mode=${sqlite.mode})`),
     ]),
     "",
   ];
@@ -1687,6 +1690,31 @@ async function buildStatusText(params: {
   return lines.join("\n");
 }
 
+async function buildSqliteDoctorSection(db: DatabaseSync): Promise<string> {
+  const { version, mode, warning } = sqliteInfo(db);
+  const path = db.prepare("SELECT file FROM pragma_database_list WHERE name = 'main'").get()?.file;
+  const lines = [buildStatLine("linked version", `${version} (journal_mode=${mode})`)];
+  let issues = 0;
+  if (warning) {
+    lines.push(buildStatLine("warning", warning));
+    issues++;
+  }
+  const task = await runDoctorCleanerTask(db, {
+    kind: "integrity",
+    databasePath: typeof path === "string" ? path : "",
+  }).catch(() => null);
+  if (task?.kind === "integrity") {
+    for (const [index, result] of Object.entries(task.checks)) {
+      if (result === "damaged") issues++;
+      lines.push(buildStatLine(index, result === "damaged" ? "damaged (rebuild advised)" : result));
+    }
+  } else {
+    lines.push(buildStatLine("FTS", "not checked"));
+  }
+  lines.push(buildStatLine("SQLite issues", String(issues)));
+  return buildSection("SQLite", lines);
+}
+
 async function buildDoctorText(params: {
   ctx: PluginCommandContext;
   db: DatabaseSync;
@@ -1709,19 +1737,21 @@ async function buildDoctorText(params: {
       })
     : null;
 
+  const lines = [
+    ...buildHeaderLines(),
+    "",
+    "🩺 Lossless Claw Doctor",
+    "",
+    await buildSqliteDoctorSection(params.db),
+    "",
+  ];
+  if (installTrackWarning) {
+    lines.push(buildInstallTrackWarningSection(installTrackWarning), "");
+  }
+  if (versionScan) {
+    lines.push(buildVersionDoctorSection(versionScan), "");
+  }
   if (current.kind === "unavailable") {
-    const lines = [
-      ...buildHeaderLines(),
-      "",
-      "🩺 Lossless Claw Doctor",
-      "",
-    ];
-    if (installTrackWarning) {
-      lines.push(buildInstallTrackWarningSection(installTrackWarning), "");
-    }
-    if (versionScan) {
-      lines.push(buildVersionDoctorSection(versionScan), "");
-    }
     lines.push(
       buildSection("📍 Current conversation", [
         buildStatLine("status", "unavailable"),
@@ -1739,18 +1769,6 @@ async function buildDoctorText(params: {
   }
 
   const stats = getDoctorSummaryStats(params.db, current.stats.conversationId);
-  const lines = [
-    ...buildHeaderLines(),
-    "",
-    "🩺 Lossless Claw Doctor",
-    "",
-  ];
-  if (installTrackWarning) {
-    lines.push(buildInstallTrackWarningSection(installTrackWarning), "");
-  }
-  if (versionScan) {
-    lines.push(buildVersionDoctorSection(versionScan), "");
-  }
   lines.push(
     buildSection("📍 Current conversation", [
       buildStatLine("conversation id", formatNumber(current.stats.conversationId)),

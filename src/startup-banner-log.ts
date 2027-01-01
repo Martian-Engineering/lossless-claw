@@ -1,4 +1,5 @@
 type StartupBannerKey =
+  | "sqlite-wal-reset"
   | "plugin-loaded"
   | "compaction-model"
   | "proactive-threshold-compaction-mode"
