@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ContextAssembler } from "../src/assembler.js";
 import type { LcmContextEngine } from "../src/engine.js";
 import type { CompactionGuards } from "../src/compaction-guards.js";
 import type { AgentMessage } from "../src/openclaw-bridge.js";
 import { estimateSerializedMessagesTokens } from "../src/estimate-tokens.js";
-import { cleanupEngineTestState, createEngineWithDeps, createSessionFilePath, makeMessage } from "./helpers.js";
+import { cleanupEngineTestState, createEngineWithDeps, createEngineWithDepsOverridesAndDb, createSessionFilePath, makeMessage } from "./helpers.js";
 
 afterEach(cleanupEngineTestState);
 
@@ -120,6 +121,58 @@ async function prepare(engine: LcmContextEngine) {
 }
 
 describe("foreground compaction before pressure eviction", () => {
+  it("remeasures a changed raw part across preparation even when no summary publishes", async () => {
+    const log = { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() };
+    const { engine, db } = createEngineWithDepsOverridesAndDb({ log }, {
+      freshTailCount: 4, freshTailMaxTokens: 1_000_000, leafChunkTokens: 6_000,
+      summaryProvider: "anthropic", summaryModel: "synthetic-summary",
+    });
+    const { conversationId } = await seed(engine);
+    const store = engine.getConversationStore();
+    const summaries = engine.getSummaryStore();
+    const reference = new ContextAssembler(store, summaries);
+    const render = () => reference.assemble({ conversationId, freshTailCount: 4, tokenBudget: Number.MAX_SAFE_INTEGER });
+    const last = (await store.getMessages(conversationId)).at(-1)!;
+    const stored = await summaries.getContextTokenCount(conversationId);
+    const before = estimateSerializedMessagesTokens((await render()).messages);
+    const summarize = vi.fn(async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      // Same IDs, order and stored counts, different provider-visible text.
+      db.prepare("UPDATE message_parts SET text_content = ?, metadata = NULL WHERE message_id = ?")
+        .run("Revised observation. ".repeat(1_000), last.messageId);
+      throw new Error("synthetic preparation failed");
+    });
+    await engine.assemble({
+      sessionId: SESSION, messages: [makeMessage({ role: "user", content: "Next" })],
+      tokenBudget: BUDGET, runtimeContext: { summarize },
+    });
+    expect(summarize).toHaveBeenCalledTimes(1);
+    const after = estimateSerializedMessagesTokens((await render()).messages);
+    expect(after).toBeGreaterThan(before);
+    expect(await summaries.getContextTokenCount(conversationId)).toBe(stored);
+    expect(log.info.mock.calls.flat().join("\n")).toContain(`before=${before} after=${after} `);
+  });
+
+  it("renders only the two distinct pressure projections when stored history alone proves pressure", async () => {
+    const { engine, log } = fixture();
+    const { messages, conversationId } = await seed(engine);
+    const stored = await engine.getSummaryStore().getContextTokenCount(conversationId);
+    expect(stored).toBeGreaterThan(BUDGET * 0.9);
+    const suffix = makeMessage({ role: "user", content: "New ordinary live input" });
+    const live = [...messages, suffix];
+    const reference = new ContextAssembler(engine.getConversationStore(), engine.getSummaryStore());
+    const before = await reference.assemble({ conversationId, tokenBudget: Number.MAX_SAFE_INTEGER, freshTailCount: 4 });
+    const hydration = vi.spyOn(engine.getConversationStore(), "getMessagesWithParts");
+    const output = await assemble(engine, live);
+    // One full projection under the queue, one after actual publication,
+    // then normal budgeted assembly. Each fits one hydration batch.
+    expect(hydration).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(output.messages)).toContain("Foreground summary");
+    expect(output.messages.filter(message => message.content === "New ordinary live input")).toHaveLength(1);
+    const pressure = Math.max(stored, estimateSerializedMessagesTokens([...before.messages, suffix]));
+    expect(log.info.mock.calls.flat().join("\n")).toContain(`before=${pressure} `);
+  });
+
   it("recovers missing maintenance before trimming, preserving history, lineage and the subsequent prefix", async () => {
     const { engine, complete, log } = fixture();
     const { messages, conversationId } = await seed(engine, true);

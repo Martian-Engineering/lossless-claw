@@ -1,6 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ContextAssembler } from "../src/assembler.js";
+import { estimateSerializedMessagesTokens } from "../src/estimate-tokens.js";
+import { estimatePressureTokens } from "../src/token-accounting.js";
 import { getLcmDbFeatures } from "../src/db/features.js";
 import { runLcmMigrations } from "../src/db/migration.js";
 import { ConversationStore } from "../src/store/conversation-store.js";
@@ -24,6 +26,27 @@ function createFixture() {
 }
 
 describe("assembler message hydration", () => {
+  it("yields during pressure projection and estimation without changing the untrimmed result", async () => {
+    const { conversations, summaries, assembler } = createFixture();
+    const { conversationId } = await conversations.createConversation({ sessionId: "pressure" });
+    const messages = await conversations.createMessagesBulk(Array.from({ length: 513 }, (_, seq) => ({
+      conversationId, seq, role: "user" as const, content: `Observation ${seq} 漢字`, tokenCount: 8,
+    })));
+    await summaries.appendContextMessages(conversationId, messages.map(message => message.messageId));
+    const input = { conversationId, freshTailCount: 4 };
+    const { debug, ...expected } = await assembler.assemble({ ...input, tokenBudget: Number.MAX_SAFE_INTEGER });
+    expect(debug?.overflowDiagnostics.totalContextItems).toBe(513);
+
+    const ticks: string[] = [];
+    setImmediate(() => ticks.push("hydrate"));
+    const projection = await assembler.assembleForPressure(input);
+    expect(ticks).toEqual(["hydrate"]);
+    expect(projection).toStrictEqual(expected);
+    setImmediate(() => ticks.push("estimate"));
+    expect(await estimatePressureTokens(projection.messages)).toBe(estimateSerializedMessagesTokens(expected.messages));
+    expect(ticks).toEqual(["hydrate", "estimate"]);
+  });
+
   it("preserves context order and current rows across a batch boundary without per-message reads", async () => {
     const { db, conversations, summaries, assembler } = createFixture();
     const conversation = await conversations.createConversation({ sessionId: "batch-order" });

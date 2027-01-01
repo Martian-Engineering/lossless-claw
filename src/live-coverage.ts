@@ -98,7 +98,7 @@ export function stripTrailingAssistantPrefill(
 }
 
 export function isVolatileLiveInputMessage(message: AgentMessage): boolean {
-  const stored = toStoredMessage(message);
+  const stored = toStoredMessageIdentity(message);
   if (stored.role !== "user" && stored.role !== "system") {
     return false;
   }
@@ -109,7 +109,7 @@ export function isVolatileLiveInputMessage(message: AgentMessage): boolean {
 }
 
 export function normalizeLiveMessageForAssemblyReconciliation(message: AgentMessage): AgentMessage {
-  const stored = toStoredMessage(message);
+  const stored = toStoredMessageIdentity(message);
   if (stored.role !== "system" && stored.role !== "tool") {
     return message;
   }
@@ -161,8 +161,8 @@ export function liveInputCoverageCapacity(params: {
    */
   isVolatileLiveInput?: boolean;
 }): number {
-  const assembled = toStoredMessage(params.assembledMessage);
-  const live = toStoredMessage(params.liveMessage);
+  const assembled = toStoredMessageIdentity(params.assembledMessage);
+  const live = toStoredMessageIdentity(params.liveMessage);
   if (messagesHaveSameLiveCoverageSignature(params.assembledMessage, params.liveMessage)) {
     return 1;
   }
@@ -246,26 +246,20 @@ export function resolveExactAssembledLiveSortIndexes(params: {
   assembledMessages: AgentMessage[];
   liveMessages: AgentMessage[];
 }): Map<number, number> {
-  const assembledSignatures = params.assembledMessages.map(createLiveCoverageSignature);
-  const liveSignatures = params.liveMessages.map(createLiveCoverageSignature);
+  // Each signature owns a stack of occurrences, preserving newest-first
+  // matching without searching the entire assembled history per live input.
+  const occurrences = new Map<string, number[]>();
+  params.assembledMessages.forEach((message, index) => {
+    const signature = createLiveCoverageSignature(message);
+    const indexes = occurrences.get(signature);
+    if (indexes) indexes.push(index);
+    else occurrences.set(signature, [index]);
+  });
   const liveSortIndexes = new Map<number, number>();
-  const usedAssembledIndexes = new Set<number>();
   for (let liveIndex = params.liveMessages.length - 1; liveIndex >= 0; liveIndex--) {
-    const liveSignature = liveSignatures[liveIndex] as string;
-    for (
-      let assembledIndex = params.assembledMessages.length - 1;
-      assembledIndex >= 0;
-      assembledIndex--
-    ) {
-      if (usedAssembledIndexes.has(assembledIndex)) {
-        continue;
-      }
-      if (assembledSignatures[assembledIndex] === liveSignature) {
-        liveSortIndexes.set(assembledIndex, liveIndex);
-        usedAssembledIndexes.add(assembledIndex);
-        break;
-      }
-    }
+    const signature = createLiveCoverageSignature(params.liveMessages[liveIndex]!);
+    const assembledIndex = occurrences.get(signature)?.pop();
+    if (assembledIndex !== undefined) liveSortIndexes.set(assembledIndex, liveIndex);
   }
   return liveSortIndexes;
 }
@@ -398,7 +392,7 @@ export function matchVolatileLiveInputsToCoverageSlots(params: {
       let exactSlotCount = 0;
       for (const signatureEntryIndexes of entryIndexesBySignature.values()) {
         const firstEntry = params.volatileLiveInputs[signatureEntryIndexes[0] as number] as VolatileLiveInputCandidate;
-        const liveContent = toStoredMessage(firstEntry.message).content;
+        const liveContent = toStoredMessageIdentity(firstEntry.message).content;
         const exactCapacity = liveContent
           ? countNonOverlappingOccurrences({ haystack: assembledContent, needle: liveContent })
           : 0;
@@ -674,13 +668,13 @@ function resolveStructuralCurrentTurnLiveIndex(params: {
     assembledIndex >= 0;
     assembledIndex--
   ) {
-    if (toStoredMessage(params.assembledMessages[assembledIndex] as AgentMessage).role === "user") {
+    if (toStoredMessageIdentity(params.assembledMessages[assembledIndex] as AgentMessage).role === "user") {
       lastAssembledUserIndex = assembledIndex;
       break;
     }
   }
   for (let liveIndex = params.liveMessages.length - 1; liveIndex >= 0; liveIndex--) {
-    const stored = toStoredMessage(params.liveMessages[liveIndex] as AgentMessage);
+    const stored = toStoredMessageIdentity(params.liveMessages[liveIndex] as AgentMessage);
     if (stored.role !== "user") {
       continue;
     }
@@ -692,7 +686,7 @@ function resolveStructuralCurrentTurnLiveIndex(params: {
       assembledIndex < params.assembledMessages.length;
       assembledIndex++
     ) {
-      const assembledStored = toStoredMessage(params.assembledMessages[assembledIndex] as AgentMessage);
+      const assembledStored = toStoredMessageIdentity(params.assembledMessages[assembledIndex] as AgentMessage);
       if (assembledStored.role !== "user") {
         continue;
       }
@@ -733,7 +727,7 @@ export function collectUncoveredVolatileLiveInputs(params: {
     )
     .map((entry) => ({
       ...entry,
-      liveText: normalizeSummaryOverlapText(toStoredMessage(entry.message).content),
+      liveText: normalizeSummaryOverlapText(toStoredMessageIdentity(entry.message).content),
     }));
   const uncovered: VolatileLiveInputEntry[] = [];
   const coveredEntriesByAssembledIndex = new Map<number, VolatileLiveInputEntry[]>();
@@ -764,6 +758,32 @@ export function collectUncoveredVolatileLiveInputs(params: {
   };
 }
 
+function planVolatileLiveInputMerge(assembledMessages: AgentMessage[], live: AgentMessage[]) {
+  const liveMessages = live.map(normalizeLiveMessageForAssemblyReconciliation);
+  const uncovered = collectUncoveredVolatileLiveInputs({ assembledMessages, liveMessages });
+  if (uncovered.entries.length === 0) return null;
+  const exactLiveSortIndexes = resolveExactAssembledLiveSortIndexes({ assembledMessages, liveMessages });
+  const liveSortIndexes = expandToolPairLiveSortIndexes({
+    assembledMessages,
+    liveSortIndexes: mergeCoveredVolatileLiveSortIndexes({
+      exactLiveSortIndexes,
+      coveredEntriesByAssembledIndex: uncovered.coveredEntriesByAssembledIndex,
+    }),
+  });
+  return { uncovered, exactLiveSortIndexes, liveSortIndexes };
+}
+
+/** Merge once before replay. Pressure needs neither eviction groups nor a pre-replay token estimate. */
+export function mergeLiveInputsForPressure(assembledMessages: AgentMessage[], liveMessages: AgentMessage[]): AgentMessage[] {
+  const plan = planVolatileLiveInputMerge(assembledMessages, liveMessages);
+  if (!plan) return assembledMessages;
+  return buildVolatileLiveInputMergedOutput({
+    retained: assembledMessages.map((message, index) => ({ message, index })),
+    appendedEntries: plan.uncovered.entries,
+    liveSortIndexes: plan.liveSortIndexes,
+  });
+}
+
 export function appendUncoveredVolatileLiveInputsWithinBudget(params: {
   assembledMessages: AgentMessage[];
   assembledEstimatedTokens: number;
@@ -780,16 +800,8 @@ export function appendUncoveredVolatileLiveInputsWithinBudget(params: {
   evictedTokens: number;
   overBudget: boolean;
 } {
-  const liveMessages = params.liveMessages.map(normalizeLiveMessageForAssemblyReconciliation);
-  const protectedAssembledIndexes = expandProtectedToolPairIndexes({
-    assembledMessages: params.assembledMessages,
-    protectedAssembledIndexes: params.protectedAssembledIndexes ?? new Set<number>(),
-  });
-  const uncovered = collectUncoveredVolatileLiveInputs({
-    assembledMessages: params.assembledMessages,
-    liveMessages,
-  });
-  if (uncovered.entries.length === 0) {
+  const plan = planVolatileLiveInputMerge(params.assembledMessages, params.liveMessages);
+  if (!plan) {
     return {
       messages: params.assembledMessages,
       estimatedTokens: params.assembledEstimatedTokens,
@@ -801,23 +813,17 @@ export function appendUncoveredVolatileLiveInputsWithinBudget(params: {
     };
   }
 
+  const { uncovered, exactLiveSortIndexes, liveSortIndexes } = plan;
+  const protectedAssembledIndexes = expandProtectedToolPairIndexes({
+    assembledMessages: params.assembledMessages,
+    protectedAssembledIndexes: params.protectedAssembledIndexes ?? new Set<number>(),
+  });
   let retained = params.assembledMessages.map((message, index) => ({ message, index }));
   const appendedEntries = uncovered.entries.slice();
   const toolPairIndexesByIndex = buildToolPairIndexesByAssembledIndex(params.assembledMessages);
-  const exactLiveSortIndexes = resolveExactAssembledLiveSortIndexes({
-    assembledMessages: params.assembledMessages,
-    liveMessages,
-  });
   const exactLiveProtectedIndexes = expandProtectedToolPairIndexes({
     assembledMessages: params.assembledMessages,
     protectedAssembledIndexes: new Set(exactLiveSortIndexes.keys()),
-  });
-  const liveSortIndexes = expandToolPairLiveSortIndexes({
-    assembledMessages: params.assembledMessages,
-    liveSortIndexes: mergeCoveredVolatileLiveSortIndexes({
-      exactLiveSortIndexes,
-      coveredEntriesByAssembledIndex: uncovered.coveredEntriesByAssembledIndex,
-    }),
   });
   let evictedMessages = 0;
   let evictedTokens = 0;

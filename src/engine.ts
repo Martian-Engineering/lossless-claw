@@ -119,11 +119,11 @@ import { describeAssembledPrefixChange, formatOverflowDiagnosticsForLog, shouldL
 import { buildDegradedLiveAssembleResult, clampMessagesToSerializedBudget, SERIALIZED_OUTPUT_CLAMP_SAFETY_RATIO, type LiveWindowState } from "./assemble-fallback.js";
 import { resolveBootstrapMaxTokens } from "./bootstrap-budget.js";
 import { batchLooksLikeHeartbeatAckTurn, pruneHeartbeatOkTurns } from "./heartbeat-filter.js";
-import { appendUncoveredVolatileLiveInputsWithinBudget, isVolatileLiveInputMessage, resolveProtectedFreshTailAssembledIndexes, stripTrailingAssistantPrefill } from "./live-coverage.js";
+import { appendUncoveredVolatileLiveInputsWithinBudget, isVolatileLiveInputMessage, mergeLiveInputsForPressure, resolveProtectedFreshTailAssembledIndexes, stripTrailingAssistantPrefill } from "./live-coverage.js";
 import { buildMessageParts, extractMessageContent, filterPersistableMessages, hasPersistableMessageRole, isDeclinedByPayloadStoragePolicy, toStoredMessage } from "./message-content.js";
 import { batchHasRawReplayIds, filterPersistedRawIdReplayBatch } from "./raw-id-replay-filter.js";
 import { PROMPT_RECALL_MAX_MESSAGES, PROMPT_RECALL_SEARCH_CANDIDATE_LIMIT, buildPromptRecallProjectionFingerprint, extractPromptRecallIdentifiers, extractPromptRecallSnippet, findPromptRecallIdentifierIndex, isPromptRecallEligibleRole, normalizePromptRecallCoverageText, normalizePromptRecallText, renderPromptRecallMessage } from "./prompt-recall.js";
-import { estimateAgentMessageTokens, extractRuntimePromptTokenCount } from "./token-accounting.js";
+import { estimateAgentMessageTokens, estimatePressureTokens, extractRuntimePromptTokenCount } from "./token-accounting.js";
 import { asRecord, formatDurationMs, resolvePositiveInteger } from "./value-utils.js";
 import { extractOpenClawSenderMetadata } from "./openclaw-sender-metadata.js";
 import { serializeCanonicalTurnPayload } from "./turn-advancement-hash.js";
@@ -1964,7 +1964,14 @@ export class LcmContextEngine implements ContextEngine {
     const initialTrigger = initialMaintenance?.pending || initialMaintenance?.running
       ? DEFERRED_ASSEMBLY_PRESSURE_RATIO
       : SERIALIZED_OUTPUT_CLAMP_SAFETY_RATIO;
-    if (await params.measure() <= Math.floor(params.tokenBudget * initialTrigger)) return null;
+    const trigger = Math.floor(params.tokenBudget * initialTrigger);
+    // Pressure is max(stored, rendered, uncovered live). A stored lower bound
+    // can prove we must enter the queue, never that we can skip recovery.
+    // If another operation is ahead, still establish raw live-suffix coverage
+    // before it can publish summaries. Always measure again under the lock.
+    const stored = await this.summaryStore.getContextTokenCount(params.conversationId);
+    if ((stored <= trigger || this.sessionOperationQueues.has(queueKey)) &&
+        await params.measure() <= trigger) return null;
 
     return this.withSessionQueue(
       queueKey,
@@ -2024,7 +2031,12 @@ export class LcmContextEngine implements ContextEngine {
           let publication = await this.executePendingCompactionCore({
             ...execution, publishPolicy: "publish-ready-only",
           });
-          after = await params.measure();
+          // No publication and an independently proven need to prepare:
+          // avoid an intermediate full render. Never report a lower bound
+          // as pressure, or carry it past a publication or preparation pass.
+          const mustPrepare = !publication.compacted && !backgroundActive && !backoffActive &&
+            before > target && await this.summaryStore.getContextTokenCount(params.conversationId) > target;
+          if (!mustPrepare) after = await params.measure();
           pending = publication.pending === true;
           reason = publication.reason ?? reason;
           if (after > target) {
@@ -4710,9 +4722,7 @@ export class LcmContextEngine implements ContextEngine {
         tokenBudget,
         contextThreshold: resolvedContextThreshold,
         measure: async () => {
-          const projection = await this.assembler.assemble({
-            ...assemblyInput, tokenBudget: Number.MAX_SAFE_INTEGER,
-          });
+          const projection = await this.assembler.assembleForPressure(assemblyInput);
           // A complete raw prefix proves where unpersisted live input starts.
           // Carry only that suffix across publication, never the summarized
           // live prefix. Ambiguous/incomplete coverage keeps the live fallback.
@@ -4725,18 +4735,14 @@ export class LcmContextEngine implements ContextEngine {
             unpersistedLiveSuffix = completeRawPrefix ? liveMessages.slice(projection.messages.length) : [];
             coverageTrailsLive = !completeRawPrefix && projection.stats.totalContextItems <= liveMessages.length;
           }
-          const withLiveInputs = appendUncoveredVolatileLiveInputsWithinBudget({
-            assembledMessages: [...projection.messages, ...unpersistedLiveSuffix],
-            assembledEstimatedTokens: projection.estimatedTokens + estimateAgentMessageTokens(unpersistedLiveSuffix),
-            liveMessages,
-            protectedAssembledIndexes: new Set<number>(),
-            tokenBudget: Number.MAX_SAFE_INTEGER,
-          });
-          const replay = restoreRawUserReplay(withLiveInputs.messages, liveMessages, replayIdentities, replaySources);
+          const withLiveInputs = mergeLiveInputsForPressure(
+            [...projection.messages, ...unpersistedLiveSuffix], liveMessages,
+          );
+          const replay = restoreRawUserReplay(withLiveInputs, liveMessages, replayIdentities, replaySources);
           return Math.max(
+            await estimatePressureTokens(replay.messages),
+            coverageTrailsLive ? await estimatePressureTokens(liveMessages) : 0,
             await this.summaryStore.getContextTokenCount(conversation.conversationId),
-            estimateSerializedMessagesTokens(replay.messages),
-            coverageTrailsLive ? estimateSerializedMessagesTokens(liveMessages) : 0,
           );
         },
       });

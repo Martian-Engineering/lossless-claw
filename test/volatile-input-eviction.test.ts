@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { appendUncoveredVolatileLiveInputsWithinBudget as append } from "../src/live-coverage.js";
+import { appendUncoveredVolatileLiveInputsWithinBudget as append, mergeLiveInputsForPressure } from "../src/live-coverage.js";
 import { clampMessagesToSerializedBudget } from "../src/assemble-fallback.js";
 import type { AgentMessage } from "../src/openclaw-bridge.js";
 import * as accounting from "../src/token-accounting.js";
@@ -24,6 +24,21 @@ function assemble(messages: AgentMessage[], live: AgentMessage[], budget: number
 afterEach(() => vi.restoreAllMocks());
 
 describe("bounded volatile-input eviction", () => {
+  it("merges uncovered pressure inputs in full-fit order with one pairing pass", () => {
+    const repeated = event("previous completion");
+    const added = event("new completion");
+    const call = { role: "assistant", content: [{ type: "toolCall", id: "x", name: "read", arguments: {} }] } as AgentMessage;
+    const result = { role: "toolResult", toolCallId: "x", toolName: "read", content: "ok" } as AgentMessage;
+    const tail = user("current input");
+    const messages = [repeated, call, result, tail];
+    const live = [repeated, repeated, added, tail];
+    const expected = assemble(messages, live, Number.MAX_SAFE_INTEGER);
+    expect(expected.appendedMessages).toBe(2);
+    const sanitizer = vi.spyOn(repair, "sanitizeToolUseResultPairing");
+    expect(mergeLiveInputsForPressure(messages, live)).toStrictEqual(expected.messages);
+    expect(sanitizer).toHaveBeenCalledTimes(1);
+  });
+
   it.each([64, 128, 256])("bounds complete projection work for %i historical messages", (count) => {
     const messages = Array.from({ length: count }, (_, index) => user(`${index}: ${"x".repeat(500)}`));
     const live = event("one new completion");
