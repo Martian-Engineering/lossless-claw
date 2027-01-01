@@ -298,6 +298,140 @@ describe("createLcmExpandQueryTool", () => {
     });
   });
 
+  it("returns a typed not-found result without error logging when every summary is stale", async () => {
+    const retrieval = makeRetrieval();
+    retrieval.describe.mockResolvedValue(null);
+    const deps = makeDeps();
+    const tool = createLcmExpandQueryTool({
+      deps,
+      lcm: makeEngine({ retrieval, conversationId: 42 }),
+      sessionId: "agent:main:main",
+      requesterSessionKey: "agent:main:main",
+    });
+
+    const result = await tool.execute("call-all-stale", {
+      summaryIds: ["sum_missing"],
+      prompt: "What happened?",
+      conversationId: 42,
+    });
+
+    expect(result.details).toMatchObject({
+      errorCode: "summary_not_found",
+      error: "No requested summaries are available.",
+      unavailableSummaries: [
+        {
+          summaryId: "sum_missing",
+          status: "unavailable",
+          errorCode: "summary_not_found",
+        },
+      ],
+      citedIds: [],
+      sourceConversationIds: [],
+      expandedSummaryCount: 0,
+      totalSourceTokens: 0,
+      truncated: false,
+    });
+    expect(callGatewayMock).not.toHaveBeenCalled();
+    expect(deps.log.error).not.toHaveBeenCalled();
+  });
+
+  it("keeps valid summaries when another requested summary disappeared", async () => {
+    const retrieval = makeRetrieval();
+    retrieval.describe.mockImplementation(async (summaryId: string) =>
+      summaryId === "sum_valid"
+        ? {
+            type: "summary",
+            summary: { conversationId: 42 },
+          }
+        : null,
+    );
+    let delegatedMessage = "";
+    callGatewayMock.mockImplementation(async (opts: unknown) => {
+      const request = opts as { method?: string; params?: Record<string, unknown> };
+      if (request.method === "agent") {
+        delegatedMessage = String(request.params?.message ?? "");
+        return { runId: "run-partial-stale" };
+      }
+      if (request.method === "agent.wait") {
+        return { status: "ok" };
+      }
+      if (request.method === "sessions.get") {
+        return {
+          messages: [
+            {
+              role: "assistant",
+              content: JSON.stringify({
+                answer: "The valid summary was recovered.",
+                citedIds: ["sum_valid"],
+                expandedSummaryCount: 1,
+                totalSourceTokens: 25,
+                truncated: false,
+              }),
+            },
+          ],
+        };
+      }
+      if (request.method === "sessions.delete") {
+        return { ok: true };
+      }
+      return {};
+    });
+    const deps = makeDeps();
+    const tool = createLcmExpandQueryTool({
+      deps,
+      lcm: makeEngine({ retrieval, conversationId: 42 }),
+      sessionId: "agent:main:main",
+      requesterSessionKey: "agent:main:main",
+    });
+
+    const result = await tool.execute("call-partial-stale", {
+      summaryIds: ["sum_valid", "sum_missing"],
+      prompt: "Recover what remains.",
+      conversationId: 42,
+    });
+
+    expect(delegatedMessage).toContain("Seed summary IDs: sum_valid");
+    expect(delegatedMessage).not.toContain("sum_missing");
+    expect(result.details).toMatchObject({
+      answer: "The valid summary was recovered.",
+      citedIds: ["sum_valid"],
+      expandedSummaryCount: 1,
+      totalSourceTokens: 25,
+      truncated: true,
+      unavailableSummaries: [
+        {
+          summaryId: "sum_missing",
+          status: "unavailable",
+          errorCode: "summary_not_found",
+        },
+      ],
+    });
+    expect(deps.log.error).not.toHaveBeenCalled();
+  });
+
+  it("still surfaces unexpected summary-store lookup failures", async () => {
+    const retrieval = makeRetrieval();
+    retrieval.describe.mockRejectedValue(new Error("sqlite read failed"));
+    const deps = makeDeps();
+    const tool = createLcmExpandQueryTool({
+      deps,
+      lcm: makeEngine({ retrieval, conversationId: 42 }),
+      sessionId: "agent:main:main",
+      requesterSessionKey: "agent:main:main",
+    });
+
+    const result = await tool.execute("call-store-failure", {
+      summaryIds: ["sum_unreadable"],
+      prompt: "What happened?",
+      conversationId: 42,
+    });
+
+    expect(result.details).toMatchObject({ error: "sqlite read failed" });
+    expect(deps.log.error).toHaveBeenCalledWith(
+      "[lcm] delegated expansion query failed: sqlite read failed",
+    );
+  });
+
   it("routes a grep-discovered summary ID into delegated expansion", async () => {
     const retrieval = makeRetrieval();
     const createdAt = new Date("2026-01-02T00:00:00.000Z");

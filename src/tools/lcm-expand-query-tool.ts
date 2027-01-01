@@ -116,6 +116,13 @@ type ExpandQueryReply = {
   truncated: boolean;
   conversationBreakdown?: ConversationBreakdown[];
   sourceConversationId?: number;
+  unavailableSummaries?: UnavailableSummary[];
+};
+
+type UnavailableSummary = {
+  summaryId: string;
+  status: "unavailable";
+  errorCode: "summary_not_found";
 };
 
 type SummaryCandidate = {
@@ -246,6 +253,7 @@ function buildExpandQueryReply(params: {
   totalSourceTokens: number;
   truncated: boolean;
   conversationBreakdown?: ConversationBreakdown[];
+  unavailableSummaries?: UnavailableSummary[];
 }): ExpandQueryReply {
   const sourceConversationIds = [...params.sourceConversationIds].sort((left, right) => left - right);
 
@@ -260,6 +268,9 @@ function buildExpandQueryReply(params: {
     totalSourceTokens: params.totalSourceTokens,
     truncated: params.truncated,
     ...(params.conversationBreakdown ? { conversationBreakdown: params.conversationBreakdown } : {}),
+    ...(params.unavailableSummaries && params.unavailableSummaries.length > 0
+      ? { unavailableSummaries: params.unavailableSummaries }
+      : {}),
   };
 }
 
@@ -304,7 +315,10 @@ function buildConversationBreakdown(results: BucketExecutionResult[]): Conversat
 }
 
 /** Preserve the legacy error text while adding structured failure accounting. */
-function buildDelegatedFailureReply(results: BucketExecutionResult[]) {
+function buildDelegatedFailureReply(
+  results: BucketExecutionResult[],
+  unavailableSummaries: UnavailableSummary[] = [],
+) {
   const firstFailure = results.find(
     (result): result is Extract<BucketExecutionResult, { status: "failed" }> =>
       result.status === "failed",
@@ -319,6 +333,7 @@ function buildDelegatedFailureReply(results: BucketExecutionResult[]) {
     expandedSummaryCount: 0,
     totalSourceTokens: 0,
     conversationBreakdown: buildConversationBreakdown(results),
+    ...(unavailableSummaries.length > 0 ? { unavailableSummaries } : {}),
   };
 }
 
@@ -482,14 +497,23 @@ async function resolveSummaryCandidates(params: {
   query?: string;
   conversationId?: number;
   conversationIds?: number[];
-}): Promise<SummaryCandidate[]> {
+}): Promise<{
+  candidates: SummaryCandidate[];
+  unavailableSummaries: UnavailableSummary[];
+}> {
   const retrieval = params.lcm.getRetrieval();
   const candidates = new Map<string, SummaryCandidate>();
+  const unavailableSummaries: UnavailableSummary[] = [];
 
   for (const summaryId of params.explicitSummaryIds) {
     const described = await retrieval.describe(summaryId);
     if (!described || described.type !== "summary" || !described.summary) {
-      throw new Error(`Summary not found: ${summaryId}`);
+      unavailableSummaries.push({
+        summaryId,
+        status: "unavailable",
+        errorCode: "summary_not_found",
+      });
+      continue;
     }
     upsertSummaryCandidate(candidates, {
       summaryId,
@@ -589,7 +613,10 @@ async function resolveSummaryCandidates(params: {
     }
   }
 
-  return Array.from(candidates.values());
+  return {
+    candidates: Array.from(candidates.values()),
+    unavailableSummaries,
+  };
 }
 
 /**
@@ -751,15 +778,28 @@ export function createLcmExpandQueryTool(input: {
           });
         }
 
-        const candidates = await resolveSummaryCandidates({
+        const candidateResolution = await resolveSummaryCandidates({
           lcm,
           explicitSummaryIds,
           query: query || undefined,
           conversationId: scopedConversationId,
           conversationIds: conversationScope.conversationIds,
         });
+        const { candidates, unavailableSummaries } = candidateResolution;
 
         if (candidates.length === 0) {
+          if (unavailableSummaries.length > 0) {
+            return jsonResult({
+              errorCode: "summary_not_found",
+              error: "No requested summaries are available.",
+              unavailableSummaries,
+              citedIds: [],
+              sourceConversationIds: [],
+              expandedSummaryCount: 0,
+              totalSourceTokens: 0,
+              truncated: false,
+            });
+          }
           if (typeof scopedConversationId !== "number") {
             return jsonResult({
               error: "No matching summaries found.",
@@ -837,9 +877,10 @@ export function createLcmExpandQueryTool(input: {
           });
           if (delegatedOutcome.status === "failed") {
             return jsonResult(
-              buildDelegatedFailureReply([
-                { ...delegatedOutcome, candidateCount: bucket.candidateCount },
-              ]),
+              buildDelegatedFailureReply(
+                [{ ...delegatedOutcome, candidateCount: bucket.candidateCount }],
+                unavailableSummaries,
+              ),
             );
           }
           const delegatedReply = delegatedOutcome.reply;
@@ -851,7 +892,8 @@ export function createLcmExpandQueryTool(input: {
               sourceConversationIds: [sourceConversationId],
               expandedSummaryCount: delegatedReply.expandedSummaryCount,
               totalSourceTokens: delegatedReply.totalSourceTokens,
-              truncated: delegatedReply.truncated,
+              truncated: delegatedReply.truncated || unavailableSummaries.length > 0,
+              unavailableSummaries,
             }),
           );
         }
@@ -916,7 +958,7 @@ export function createLcmExpandQueryTool(input: {
             result.status === "success",
         );
         if (successfulResults.length === 0) {
-          return jsonResult(buildDelegatedFailureReply(bucketResults));
+          return jsonResult(buildDelegatedFailureReply(bucketResults, unavailableSummaries));
         }
 
         return jsonResult(
@@ -937,8 +979,10 @@ export function createLcmExpandQueryTool(input: {
             ),
             truncated:
               successfulResults.some((result) => result.reply.truncated)
-              || bucketResults.some((result) => result.status !== "success"),
+              || bucketResults.some((result) => result.status !== "success")
+              || unavailableSummaries.length > 0,
             conversationBreakdown: buildConversationBreakdown(bucketResults),
+            unavailableSummaries,
           }),
         );
       } catch (error) {
