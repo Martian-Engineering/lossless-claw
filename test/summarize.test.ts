@@ -762,6 +762,25 @@ describe("createLcmSummarizeFromLegacyParams", () => {
     expect(estimateTokens(summary)).toBeLessThanOrEqual(64);
   });
 
+  it("cuts a deadline-limited call without truncating or trying another provider", async () => {
+    const deps = makeDeps({
+      config: { ...makeDeps().config, fallbackProviders: [{ provider: "other", model: "backup" }] },
+      complete: vi.fn(() => new Promise<Awaited<ReturnType<LcmDependencies["complete"]>>>(() => {})),
+    });
+    const summarize = await createSummarizeFn({ deps, legacyParams: { provider: "test", model: "main" } });
+    vi.useFakeTimers();
+    try {
+      const result = summarize!("source", false, { deadlineAt: Date.now() + 20_000 }).catch((err) => err.name);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(await result).toBe("LcmSummaryBudgetCutError");
+      expect(deps.complete).toHaveBeenCalledTimes(1);
+      expect(getDepsLogText(deps)).not.toContain("source=fallback");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("falls back deterministically when the initial summarizer call times out", async () => {
     try {
       const deps = makeDeps({

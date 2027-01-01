@@ -2,6 +2,7 @@
 // Split from the former monolithic test/lcm-integration.test.ts.
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { CompactionEngine, type CompactionConfig } from "../src/compaction.js";
+import { LcmSummaryBudgetCutError } from "../src/summarize.js";
 import { detectDoctorMarker } from "../src/plugin/lcm-doctor-shared.js";
 import {
   createMockConversationStore,
@@ -43,6 +44,43 @@ describe("LCM integration: compactFullSweep bounds", () => {
       tokenCountFn: (_i, content) => estimateTokens(content),
     });
   };
+
+  it("keeps a committed pass when a second call would exceed the operation deadline", async () => {
+    const engine = new CompactionEngine(convStore as any, sumStore as any, manyPassConfig({}));
+    await seedManyMessages();
+    let now = Date.now();
+    const deadlineAt = now + 40_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const summarize = vi.fn(async () => {
+        now += 30_000;
+        return "short";
+      });
+      const result = await engine.compactFullSweep({
+        conversationId: CONV_ID, tokenBudget: 10_000, force: true, summarize,
+        summaryModel: "test/model", operationDeadlineAt: deadlineAt,
+      });
+      expect(summarize).toHaveBeenCalledTimes(1);
+      expect(summarize).toHaveBeenCalledWith(expect.any(String), false, expect.objectContaining({ deadlineAt }));
+      expect(result).toMatchObject({ actionTaken: true, stoppedAtBudget: true });
+      expect(result.tokensAfter).toBe(await sumStore.getContextTokenCount(CONV_ID));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("leaves raw inputs unchanged on a budget cut without signaling an auth failure", async () => {
+    const engine = new CompactionEngine(convStore as any, sumStore as any, manyPassConfig({}));
+    await seedManyMessages();
+    const before = await sumStore.getContextItems(CONV_ID);
+    const result = await engine.compactFullSweep({
+      conversationId: CONV_ID, tokenBudget: 10_000, force: true,
+      summarize: async () => { throw new LcmSummaryBudgetCutError(); },
+    });
+    expect(result).toMatchObject({ actionTaken: false, stoppedAtBudget: true });
+    expect(result.authFailure).toBeFalsy();
+    expect(await sumStore.getContextItems(CONV_ID)).toEqual(before);
+  });
 
   it("stops cleanly at the iteration cap with a consistent partial result", async () => {
     const engine = new CompactionEngine(
