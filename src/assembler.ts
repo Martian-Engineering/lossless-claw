@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { ContextEngine } from "./openclaw-bridge.js";
 import { sanitizeToolUseResultPairing } from "./transcript-repair.js";
 import type {
@@ -1514,6 +1515,15 @@ export class ContextAssembler {
    * 5. Return the final ordered messages in chronological order.
    */
   async assemble(input: AssembleContextInput): Promise<AssembleContextResult> {
+    return this.project(input, false);
+  }
+
+  /** Measure before eviction with identical rendering and pairing, but no output-only diagnostics. */
+  async assembleForPressure(input: Omit<AssembleContextInput, "tokenBudget">): Promise<AssembleContextResult> {
+    return this.project({ ...input, tokenBudget: Number.MAX_SAFE_INTEGER }, true);
+  }
+
+  private async project(input: AssembleContextInput, pressureOnly: boolean): Promise<AssembleContextResult> {
     const { conversationId, tokenBudget } = input;
     const freshTailCount = input.freshTailCount ?? 8;
 
@@ -1530,7 +1540,7 @@ export class ContextAssembler {
 
     // Step 2: Resolve each context item into a ResolvedItem, then apply any
     // active focus overlay without mutating canonical context_items rows.
-    const canonicalResolved = await this.resolveItems(contextItems);
+    const canonicalResolved = await this.resolveItems(contextItems, pressureOnly);
     await this.preserveCurrentUserBoundary(canonicalResolved);
     const resolved = await this.applyFocusOverlay(conversationId, canonicalResolved);
 
@@ -1665,11 +1675,6 @@ export class ContextAssembler {
     selected.sort((a, b) => a.ordinal - b.ordinal || (a.isFocusBrief ? -1 : b.isFocusBrief ? 1 : 0));
 
     const estimatedTokens = evictableTokens + tailTokens + focusBriefTokens;
-    const overflowDiagnostics = buildOverflowDiagnostics({
-      resolved,
-      selected,
-      tokenBudget,
-    });
 
     // Normalize assistant string content to array blocks (some providers return
     // content as a plain string; Anthropic expects content block arrays).
@@ -1723,13 +1728,18 @@ export class ContextAssembler {
       (entry) => !isEmptyMessageContent(entry.message),
     );
     const cleaned = cleanedEntries.map((entry) => entry.message);
+    const repaired = sanitizeToolUseResultPairing(cleaned, this.log) as AgentMessage[];
+    const stats = { rawMessageCount, summaryCount, totalContextItems: resolved.length };
+    // The pressure probe never consumes overflow diagnostics, fresh-tail
+    // protection or hashes of the full pre/post-repair transcript.
+    if (pressureOnly) return { messages: repaired, estimatedTokens, stats };
+
     const preSanitizeEvictableMessages = cleanedEntries
       .filter((entry) => entry.segment === "evictable")
       .map((entry) => entry.message);
     const preSanitizeFreshTailMessages = cleanedEntries
       .filter((entry) => entry.segment === "freshTail")
       .map((entry) => entry.message);
-    const repaired = sanitizeToolUseResultPairing(cleaned, this.log) as AgentMessage[];
     const protectionHashes = new Set([
       ...freshTailProtectionMessageHashes(preSanitizeFreshTailMessages),
       ...repairedFreshTailProtectionMessageHashes(cleanedEntries),
@@ -1737,11 +1747,7 @@ export class ContextAssembler {
     return {
       messages: repaired,
       estimatedTokens,
-      stats: {
-        rawMessageCount,
-        summaryCount,
-        totalContextItems: resolved.length,
-      },
+      stats,
       debug: {
         freshTailOrdinal,
         orphanStrippingOrdinal,
@@ -1765,7 +1771,7 @@ export class ContextAssembler {
         freshTailProtectionMessageHashes: [...protectionHashes],
         preSanitizeMessagesHash: hashMessages(cleaned as AgentMessage[]),
         finalMessagesHash: hashMessages(repaired),
-        overflowDiagnostics,
+        overflowDiagnostics: buildOverflowDiagnostics({ resolved, selected, tokenBudget }),
         stubStats,
       },
     };
@@ -1845,9 +1851,16 @@ export class ContextAssembler {
    *
    * Items that cannot be resolved (e.g. deleted message) are silently skipped.
    */
-  private async resolveItems(contextItems: ContextItemRecord[]): Promise<ResolvedItem[]> {
+  private async resolveItems(contextItems: ContextItemRecord[], cooperative: boolean): Promise<ResolvedItem[]> {
     const resolved: ResolvedItem[] = [];
+    let nextYield = 256;
     for (let offset = 0; offset < contextItems.length;) {
+      // SQLite and reconstruction are synchronous even though the store
+      // methods return promises. Give other sessions a turn between batches.
+      if (cooperative && offset >= nextYield) {
+        await yieldToEventLoop();
+        nextYield = offset + 256;
+      }
       const item = contextItems[offset]!;
       if (item.itemType !== "message" || item.messageId == null) {
         if (item.itemType === "summary" && item.summaryId != null) {

@@ -3,6 +3,7 @@
  *
  * Extracted from engine.ts (Phase 1 of the engine decomposition).
  */
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { estimateSerializedMessagesTokens, estimateTokens, stripOpaqueBlockSignatures } from "./estimate-tokens.js";
 import { isTextBlock } from "./message-content.js";
 import type { AgentMessage } from "./openclaw-bridge.js";
@@ -167,4 +168,16 @@ export function extractRuntimePromptTokenCount(runtimeContext?: Record<string, u
  */
 export function estimateAgentMessageTokens(messages: AgentMessage[]): number {
   return estimateSerializedMessagesTokens(messages);
+}
+
+/** The pressure probe sees the full history. Yield between exact additive estimates. */
+export async function estimatePressureTokens(messages: readonly AgentMessage[]): Promise<number> {
+  const batchSize = 256;
+  if (messages.length <= batchSize) return estimateSerializedMessagesTokens(messages);
+  let total = 0;
+  for (let offset = 0; offset < messages.length; offset += batchSize) {
+    if (offset > 0) await yieldToEventLoop();
+    total += estimateSerializedMessagesTokens(messages.slice(offset, offset + batchSize));
+  }
+  return total;
 }

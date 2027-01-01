@@ -7,6 +7,7 @@ import {
   buildMessageParts,
   stripModelIdentityFromMetadataJson,
   toStoredMessage,
+  toStoredMessageIdentity,
   type StoredMessage,
 } from "./message-content.js";
 import type { AgentMessage } from "./openclaw-bridge.js";
@@ -34,7 +35,7 @@ export function isBootstrapReplayCandidateMessage(message: AgentMessage): boolea
 }
 
 export function createLosslessMessageSignature(message: AgentMessage): string {
-  const stored = toStoredMessage(message);
+  const stored = toStoredMessageIdentity(message);
   const parts = buildMessageParts({
     sessionId: "lossless-message-signature",
     message,
@@ -115,7 +116,7 @@ export function messagesHaveSameLosslessSignature(left: AgentMessage, right: Age
 }
 
 export function createLiveCoverageSignature(message: AgentMessage): string {
-  const stored = toStoredMessage(message);
+  const stored = toStoredMessageIdentity(message);
   if (
     (stored.role === "user" || stored.role === "system" || stored.role === "assistant") &&
     stored.content.length > 0 &&
@@ -198,7 +199,7 @@ export function createCanonicalToolTextCoverageSignature(
   message: AgentMessage,
   fallbackContent: string,
 ): string | undefined {
-  const stored = toStoredMessage(message);
+  const stored = toStoredMessageIdentity(message);
   if (stored.role !== "tool" || fallbackContent.length === 0) {
     return undefined;
   }
