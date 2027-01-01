@@ -335,6 +335,16 @@ describe("foreground compaction before pressure eviction", () => {
       .toMatchObject({ pending: true, running: false, lastFailureSummary: null });
   });
 
+  it("does not use the background preparation budget on the assembly path", async () => {
+    const { engine, complete } = fixture({ maxSweepIterations: 1, maxBackgroundSteps: 12 });
+    const { messages, conversationId } = await seed(engine);
+    await assemble(engine, messages);
+    expect(complete).not.toHaveBeenCalled(); // the single foreground step only planned
+    expect(await engine.getPendingSummaryStore().getActiveBatchForConversation(conversationId)).not.toBeNull();
+    await assemble(engine, messages);
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the current user admission and complete tool exchange outside compaction", async () => {
     const { engine } = fixture({ freshTailCount: 1 });
     const { conversationId } = await seed(engine);

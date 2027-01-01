@@ -394,6 +394,7 @@ export type ContextEngine = {
     reason?: SubagentEndReason;
   }): Promise<void>;
   maintain?(params: {
+    abortSignal?: AbortSignal;
     sessionId: string;
     sessionFile: string;
     sessionKey?: string;

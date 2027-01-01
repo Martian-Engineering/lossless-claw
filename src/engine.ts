@@ -300,6 +300,13 @@ type DeferredCompactionDebtDrainParams = {
 };
 type PendingSummaryPreparationDrainParams = DeferredCompactionDebtDrainParams;
 
+/** Call-bound only: never enqueue an abort signal or refresh the deadline on re-entry. */
+type BackgroundPreparationBudget = {
+  abortSignal: AbortSignal;
+  deadlineAt: number;
+  maxSteps: number;
+};
+
 function buildContextEngineProjectionEpoch(
   conversationId: number,
   contextItems: ContextItemRecord[],
@@ -591,6 +598,7 @@ export class LcmContextEngine implements ContextEngine {
         "runtimeSettings",
         "onProgress",
         "budget",
+        ...(this.config.maxBackgroundSteps !== undefined ? ["abortSignal"] : []),
       ],
       transcriptSemantics: {
         currentTurnFence: "before-current-turn-entry-v1",
@@ -1110,6 +1118,7 @@ export class LcmContextEngine implements ContextEngine {
   /** Advance below-threshold pending summary preparation only when the session is idle. */
   private async drainPendingSummaryPreparationIfIdle(
     params: PendingSummaryPreparationDrainParams & { queueKey: string; runtimeContext?: ContextEngineMaintenanceRuntimeContext },
+    background?: BackgroundPreparationBudget,
   ): Promise<ContextEngineMaintenanceResult | undefined> {
     const sessionLabel = formatSessionLabel(params.sessionId, params.sessionKey);
     const busyQueue = this.sessionOperationQueues.get(params.queueKey);
@@ -1152,13 +1161,15 @@ export class LcmContextEngine implements ContextEngine {
         legacyParams,
         runtimeContext: params.runtimeContext,
         sessionQueueHeld: false,
+        background,
         publishPolicy: "prepare-only",
       });
       this.deps.log.debug(
         `[lcm] background pending summary preparation done conversation=${params.conversationId} ${sessionLabel} changed=${result.compacted} reason=${result.reason ?? "none"} prepReason=${params.reason}`,
       );
       if (
-        result.pending === true && result.reason === "pending summary work remains"
+        result.pending === true && result.reason === "pending summary work remains" &&
+        !(background && this.maintenanceRequests.has(params.queueKey))
       ) {
         const { runtimeContext: _runtimeContext, queueKey: _queueKey, ...request } = params;
         this.schedulePendingSummaryPreparationDrain(request);
@@ -1178,6 +1189,7 @@ export class LcmContextEngine implements ContextEngine {
    */
   private async drainDeferredCompactionDebtIfIdle(
     params: DeferredCompactionDebtDrainParams & { queueKey: string; runtimeContext?: ContextEngineMaintenanceRuntimeContext },
+    background?: BackgroundPreparationBudget,
   ): Promise<ContextEngineMaintenanceResult | undefined> {
     const sessionLabel = formatSessionLabel(params.sessionId, params.sessionKey);
     const busyQueue = this.sessionOperationQueues.get(params.queueKey);
@@ -1231,6 +1243,7 @@ export class LcmContextEngine implements ContextEngine {
         legacyParams,
         runtimeContext: params.runtimeContext,
         sessionQueueHeld: false,
+        background,
         pendingPublishPolicy: "publish-if-ready",
       });
       if (result) {
@@ -1256,7 +1269,8 @@ export class LcmContextEngine implements ContextEngine {
         !nextMaintenance.running &&
         !retryBackoffActive &&
         !pendingSummariesReadyForPublish &&
-        !pendingSummaryModelUnavailable
+        !pendingSummaryModelUnavailable &&
+        !(background && this.maintenanceRequests.has(params.queueKey))
       ) {
         const currentTokenCount =
           result?.changed === true
@@ -1293,6 +1307,7 @@ export class LcmContextEngine implements ContextEngine {
     force?: boolean;
     sessionQueueHeld?: boolean;
     pendingPublishPolicy?: PendingCompactionPublishPolicy;
+    background?: BackgroundPreparationBudget;
   }): Promise<(ContextEngineMaintenanceResult & { exhausted?: boolean }) | null> {
     const maintenance = await this.compactionMaintenanceStore.getConversationCompactionMaintenance(
       params.conversationId,
@@ -1518,6 +1533,7 @@ export class LcmContextEngine implements ContextEngine {
         force: params.force === true,
         sessionQueueHeld: params.sessionQueueHeld === true,
         publishPolicy: params.pendingPublishPolicy ?? "publish-if-ready",
+        background: params.background,
       });
       let publicationPressureRemains = false;
       if (params.pendingPublishPolicy === "publish-ready-only" && result.compacted) {
@@ -1637,12 +1653,40 @@ export class LcmContextEngine implements ContextEngine {
     force?: boolean;
     sessionQueueHeld?: boolean;
     maxPendingSteps?: number;
+    background?: BackgroundPreparationBudget;
     publishPolicy?: PendingCompactionPublishPolicy;
     abortSignal?: AbortSignal;
     onProgress?: () => void;
   }): Promise<CompactResult & { hostPreempted?: boolean; pending?: boolean }> {
     const breakerScope = this.resolveSessionQueueKey(params.sessionId, params.sessionKey);
     const publicationOnly = params.publishPolicy === "publish-ready-only";
+    const background = params.background;
+    // Yield at step boundaries and at every provider attempt (including retries).
+    // A lifecycle interruption releases a claimed node without spending a retry.
+    const stopReason = (queueHeld = false) => {
+      if (!background) return;
+      if (background.abortSignal.aborted) return "background maintenance cancelled";
+      if (Date.now() >= background.deadlineAt) return "background maintenance deadline";
+      if (this.maintenanceRequests.has(breakerScope) ||
+          (!queueHeld && this.sessionOperationQueues.has(breakerScope))) {
+        return "background maintenance superseded";
+      }
+    };
+    const yieldPass = (reason: string) => ({
+      ok: true, compacted: false, pending: true, hostPreempted: true, reason,
+    });
+    let admissionInterrupted = false;
+    const checkAdmission = (queueHeld = false) => {
+      const reason = stopReason(queueHeld);
+      if (reason) {
+        admissionInterrupted = true;
+        throw new LcmRuntimeLifecycleError(reason);
+      }
+    };
+    const stillCurrent = async () => {
+      const current = await this.conversationStore.getConversationForSession(params);
+      return current?.conversationId === params.conversationId;
+    };
     // Publication consumes prepared work without resolving a model or spending
     // tokens. Give it a chance before any guard that blocks new generation.
     if (!publicationOnly && params.publishPolicy !== "prepare-only") {
@@ -1652,10 +1696,10 @@ export class LcmContextEngine implements ContextEngine {
         const publication = await this.executePendingCompactionCore({
           ...params, publishPolicy: "publish-ready-only",
         });
-        if (publication.compacted) return publication;
+        if (publication.compacted || publication.hostPreempted) return publication;
       }
     }
-    const pendingManualCompaction = isManualCompactionRequest(params);
+    const pendingManualCompaction = !background && isManualCompactionRequest(params);
     const allowEmergencyFallback = params.force === true || pendingManualCompaction;
     const resolvedSummarizer = publicationOnly ? {
       summarize: async () => {
@@ -1671,6 +1715,7 @@ export class LcmContextEngine implements ContextEngine {
       customInstructions: params.customInstructions,
       breakerScope,
       allowEmergencyFallback,
+      ...(background ? { onSummaryAttempt: () => checkAdmission() } : {}),
     });
     if (
       !publicationOnly &&
@@ -1719,15 +1764,23 @@ export class LcmContextEngine implements ContextEngine {
     const withPublishLock =
       params.sessionQueueHeld === true
         ? undefined
-        : <T>(operation: () => Promise<T>) =>
-            this.withSessionQueue(
+        : <T>(operation: () => Promise<T>) => {
+            checkAdmission();
+            return this.withSessionQueue(
               breakerScope,
-              operation,
+              background ? async () => {
+                if (!(await stillCurrent())) {
+                  throw new LcmRuntimeLifecycleError("background session replaced");
+                }
+                checkAdmission(true);
+                return operation();
+              } : operation,
               {
                 operationName: "pendingSummaryPublish",
                 context: formatSessionLabel(params.sessionId, params.sessionKey),
               },
             );
+          };
     const pendingFreshTailCount =
       params.contextThresholdOverride?.freshTailCount ?? this.config.freshTailCount;
     const pendingLeafChunkTokens =
@@ -1762,18 +1815,37 @@ export class LcmContextEngine implements ContextEngine {
     const configuredMaxSteps =
       typeof params.maxPendingSteps === "number" && Number.isFinite(params.maxPendingSteps)
         ? params.maxPendingSteps
-        : this.config.maxSweepIterations;
+        : background?.maxSteps ?? this.config.maxSweepIterations;
     const maxSteps = Math.max(1, Math.floor(configuredMaxSteps));
     const tokensBeforePublication =
       params.publishPolicy === "prepare-only"
         ? undefined
         : await this.summaryStore.getContextTokenCount(params.conversationId);
-    for (let step = 0; step < maxSteps; step += 1) {
-      lastResult = await coordinator.runOnce({
-        conversationId: params.conversationId,
-        sessionKey: params.sessionKey,
-        publishPolicy: params.publishPolicy,
-      });
+    // A final ready-only opportunity may publish a prefix prepared in this
+    // pass. It cannot plan, claim or spend, and shares the original deadline.
+    const publishPrefix = background && params.publishPolicy === "publish-if-ready";
+    for (let step = 0; step < maxSteps + (publishPrefix ? 1 : 0); step += 1) {
+      const finalPublication = step === maxSteps;
+      if (finalPublication && !preparedSteps) break;
+      if (background) {
+        // Planning and local completions can run entirely in microtasks.
+        // Give the host a chance to cancel before starting the next step.
+        if (step > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        if (!(await stillCurrent())) return yieldPass("background session replaced");
+      }
+      const reason = stopReason();
+      if (reason) return yieldPass(reason);
+      try {
+        lastResult = await coordinator.runOnce({
+          conversationId: params.conversationId,
+          sessionKey: params.sessionKey,
+          publishPolicy: finalPublication ? "publish-ready-only" : params.publishPolicy,
+        });
+      } catch (error) {
+        if (background && error instanceof LcmRuntimeLifecycleError) return yieldPass(error.message);
+        throw error;
+      }
+      if (finalPublication && lastResult.status !== "published") break;
       if (lastResult.status === "published") {
         const tokensAfterPublication = await this.summaryStore.getContextTokenCount(
           params.conversationId,
@@ -1794,6 +1866,9 @@ export class LcmContextEngine implements ContextEngine {
         };
       }
       if (lastResult.status === "failed") {
+        if (lastResult.lifecycleInterrupted && (background?.abortSignal.aborted || admissionInterrupted)) {
+          return yieldPass(lastResult.failureSummary);
+        }
         if (lastResult.lifecycleInterrupted) {
           this.deps.log.warn(
             `[lcm] summarization interrupted by host runtime lifecycle conversation=${params.conversationId} ${formatSessionLabel(params.sessionId, params.sessionKey)} cause="${lastResult.failureSummary}"; pending summaries and compaction debt kept for the next drain`,
@@ -1876,6 +1951,8 @@ export class LcmContextEngine implements ContextEngine {
               result: lastResult,
             };
           }
+          const stopped = stopReason();
+          if (stopped) return yieldPass(stopped);
           const runLegacyCompaction = () => this.executeCompactionCore({
             conversationId: params.conversationId,
             sessionId: params.sessionId,
@@ -1890,7 +1967,7 @@ export class LcmContextEngine implements ContextEngine {
             compactionTarget: params.compactionTarget,
             reason: params.reason,
             force: params.force === true,
-            abortSignal: params.abortSignal,
+            abortSignal: background?.abortSignal ?? params.abortSignal,
             onProgress: params.onProgress,
           });
           if (params.sessionQueueHeld === true) {
@@ -3440,6 +3517,7 @@ export class LcmContextEngine implements ContextEngine {
   }
 
   async maintain(params: {
+    abortSignal?: AbortSignal;
     sessionId: string;
     sessionFile: string;
     sessionKey?: string;
@@ -3448,6 +3526,13 @@ export class LcmContextEngine implements ContextEngine {
   }): Promise<ContextEngineMaintenanceResult> {
     const hostApprovedRuntimeMaintenance =
       params.runtimeContext?.allowDeferredCompactionExecution === true;
+    const background = hostApprovedRuntimeMaintenance && params.abortSignal && this.config.maxBackgroundSteps
+      ? {
+          abortSignal: params.abortSignal,
+          deadlineAt: Date.now() + this.config.sweepDeadlineMs,
+          maxSteps: this.config.maxBackgroundSteps,
+        } : undefined;
+    background?.abortSignal.throwIfAborted();
     if (this.shouldIgnoreSession({ sessionId: params.sessionId, sessionKey: params.sessionKey })) {
       return {
         changed: false,
@@ -3471,6 +3556,12 @@ export class LcmContextEngine implements ContextEngine {
       changed: false, bytesFreed: 0, rewrittenEntries: 0, reason,
     });
     if (!conversation) return unchanged("conversation not found");
+    // A duplicate admission must not consume a newer turn's request. Its
+    // presence tells the active pass to yield instead of publishing stale work.
+    if (background && (this.deferredCompactionDrains.has(queueKey) ||
+        this.pendingSummaryPreparationDrains.has(queueKey) || this.sessionOperationQueues.has(queueKey))) {
+      return unchanged("background maintenance busy");
+    }
     const hostTokenBudget = this.resolveTokenBudget({
       runtimeSettings: params.runtimeSettings,
       runtimeContext: params.runtimeContext,
@@ -3508,14 +3599,17 @@ export class LcmContextEngine implements ContextEngine {
     };
     let result: ContextEngineMaintenanceResult | undefined;
     if (maintenance?.pending || maintenance?.running) {
-      result = await this.drainDeferredCompactionDebtIfIdle(work);
+      result = await this.drainDeferredCompactionDebtIfIdle(work, background);
     } else {
       const leaf = await this.compaction.evaluateLeafTrigger(
         conversation.conversationId, this.config.leafChunkTokens, tokenBudget,
       );
       if (!leaf.shouldCompact) return outcome;
-      result = await this.drainPendingSummaryPreparationIfIdle(work);
+      result = await this.drainPendingSummaryPreparationIfIdle(work, background);
     }
+    // The host owns the cancellation reason. Reject only after claims, debt
+    // and the single-drain guard have settled.
+    background?.abortSignal.throwIfAborted();
     return result ?? outcome;
   }
 

@@ -104,6 +104,7 @@
         "condensedMinFanout",
         "condensedMinFanoutHard",
         "maxSweepIterations",
+        "maxBackgroundSteps",
         "sweepDeadlineMs",
         "compactUntilUnderDeadlineMs",
         "proactiveThresholdCompactionMode",
@@ -240,6 +241,10 @@
     "maxSweepIterations": {
       "label": "Max Sweep Iterations",
       "help": "Hard cap on summarizer passes within a single full compaction sweep (default 12). Bounds how long a sweep can run on the turn-critical path; on hitting the cap the sweep stops cleanly with a partial result."
+    },
+    "maxBackgroundSteps": {
+      "label": "Max Background Steps",
+      "help": "Optional planning and preparation step limit per cancellable background maintenance pass. Uses the sweep deadline. Omit to share Max Sweep Iterations; raising this can increase summary costs."
     },
     "sweepDeadlineMs": {
       "label": "Sweep Deadline (ms)",
@@ -609,6 +614,10 @@
         "type": "integer",
         "minimum": 1,
         "default": 12
+      },
+      "maxBackgroundSteps": {
+        "type": "integer",
+        "minimum": 1
       },
       "sweepDeadlineMs": {
         "type": "integer",

@@ -102,6 +102,19 @@ describe("resolveLcmConfig", () => {
     expect(manifest.uiHints.bootstrapMaxTokens.placeholder).toBe("Auto (at least 6000)");
   });
 
+  it("keeps background preparation opt-in and independent of the sweep limit", () => {
+    const config = { maxSweepIterations: 1, maxBackgroundSteps: 4 };
+    expect(resolveLcmConfig({}, {}).maxBackgroundSteps).toBeUndefined();
+    expect(resolveLcmConfig({}, config)).toMatchObject(config);
+    expect(resolveLcmConfig({ LCM_MAX_BACKGROUND_STEPS: "8" }, config))
+      .toMatchObject({ maxSweepIterations: 1, maxBackgroundSteps: 8 });
+    for (const invalid of ["0", "-1", "2.5", "12ms"]) {
+      expect(resolveLcmConfig({ LCM_MAX_BACKGROUND_STEPS: invalid }, {}).maxBackgroundSteps).toBeUndefined();
+    }
+    expect(manifest.configSchema.properties.maxBackgroundSteps).toEqual({ type: "integer", minimum: 1 });
+    expect(manifest.uiHints.maxBackgroundSteps.label).toBe("Max Background Steps");
+  });
+
   it("reads values from plugin config", () => {
     const config = resolveLcmConfig({}, {
       contextThreshold: 0.5,
