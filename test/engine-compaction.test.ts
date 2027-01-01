@@ -67,7 +67,7 @@ function buildRuntimeSettings(executionHostId: string): ContextEngineRuntimeSett
 }
 
 describe("LcmContextEngine compaction telemetry", () => {
-  it("does not feed engine-ingested reasoning parts into compaction summarizer input", async () => {
+  it("keeps written and spoken answers in history and leaf summaries without summarizing reasoning", async () => {
     const privateReasoning = "PRIVATE_STORED_REASONING_TRACE";
     let summarizerInput = "";
     const engine = createEngineWithDeps(
@@ -91,6 +91,13 @@ describe("LcmContextEngine compaction telemetry", () => {
     );
     const sessionId = randomUUID();
 
+    const spoken = "The next train leaves at noon.";
+    const voiceReply = {
+      role: "assistant",
+      content: [{ type: "thinking", thinking: privateReasoning }, { type: "text", text: "" }],
+      openclawDelivery: { tts: { tagged: true, text: spoken } },
+    };
+    await engine.ingest({ sessionId, message: voiceReply });
     await engine.ingest({
       sessionId,
       message: {
@@ -109,6 +116,10 @@ describe("LcmContextEngine compaction telemetry", () => {
       }),
     });
 
+    const history = await engine.assemble({ sessionId, messages: [], tokenBudget: 10_000 });
+    expect(history.messages).toContainEqual(expect.objectContaining({
+      role: "assistant", content: expect.arrayContaining([{ type: "text", text: spoken }]),
+    }));
     const result = await engine.compact({
       sessionId,
       sessionFile: createSessionFilePath("reasoning-parts-compact"),
@@ -118,6 +129,7 @@ describe("LcmContextEngine compaction telemetry", () => {
     });
 
     expect(result.compacted).toBe(true);
+    expect(summarizerInput).toContain(spoken);
     expect(summarizerInput).toContain("Visible assistant answer.");
     expect(summarizerInput).not.toContain(privateReasoning);
   });
