@@ -20,7 +20,7 @@
  *   "lcm_expand OR crash" →  '"lcm_expand" "OR" "crash"'
  *   'hello "world"'       →  '"hello" "world"'
  */
-export function sanitizeFts5Query(raw: string): string {
+function quotedTerms(raw: string): string[] {
   // Preserve user-quoted phrases: extract "..." groups first, then tokenize the rest.
   const parts: string[] = [];
   const phraseRegex = /"([^"]+)"/g;
@@ -46,5 +46,23 @@ export function sanitizeFts5Query(raw: string): string {
     parts.push(`"${t.replace(/"/g, "")}"`);
   }
 
+  return parts;
+}
+
+export function sanitizeFts5Query(raw: string): string {
+  const parts = quotedTerms(raw);
   return parts.length > 0 ? parts.join(" ") : '""';
+}
+
+const stopWords = new Set(["a", "an", "and", "are", "about", "did", "do", "for", "in", "is", "of", "on", "the", "to", "was", "we", "what", "when", "where", "which", "who", "with"]);
+
+export function buildAnyTermFts5Query(raw: string): string | null {
+  const terms = new Map<string, string>();
+  for (const term of quotedTerms(raw)) {
+    const key = term.slice(1, -1).toLowerCase();
+    if (!stopWords.has(key) && /[\p{L}\p{N}]/u.test(key)) {
+      terms.set(key, term);
+    }
+  }
+  return terms.size < 2 ? null : [...terms.values()].join(" OR ");
 }

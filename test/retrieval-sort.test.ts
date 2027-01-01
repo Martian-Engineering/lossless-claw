@@ -40,6 +40,43 @@ function createStores() {
 }
 
 describe("RetrievalEngine sort modes", () => {
+  itIfFts5("broadens an empty full-text query once without widening conversation scope", async () => {
+    const { db, conversationStore, summaryStore } = createStores();
+    const retrieval = new RetrievalEngine(conversationStore, summaryStore);
+    try {
+      const { conversationId } = await conversationStore.createConversation({ sessionId: "local" });
+      const other = await conversationStore.createConversation({ sessionId: "other" });
+      await conversationStore.createMessagesBulk([
+        { conversationId, seq: 1, role: "user", content: "staging database", tokenCount: 3 },
+        { conversationId, seq: 2, role: "user", content: "staging only", tokenCount: 3 },
+        { conversationId: other.conversationId, seq: 1, role: "user", content: "rollback", tokenCount: 2 },
+      ]);
+      await summaryStore.insertSummary({
+        conversationId, summaryId: "sum_retry", kind: "leaf", depth: 0,
+        content: "rollback", tokenCount: 3,
+      });
+      const input = { mode: "full_text", scope: "both", conversationId } as const;
+      const retry = await retrieval.grep({ ...input, query: 'what "staging database" rollback' });
+      expect(retry.broadened).toBe("any_term");
+      expect(retry.messages.map((row) => row.snippet)).toHaveLength(1);
+      expect(retry.messages[0].conversationId).toBe(conversationId);
+      expect(retry.summaries.map((row) => row.summaryId)).toEqual(["sum_retry"]);
+      const strict = await retrieval.grep({ ...input, query: "staging database" });
+      expect(strict.totalMatches).toBe(1);
+      expect(strict).not.toHaveProperty("broadened");
+      expect((await retrieval.grep({ ...input, query: "database DATABASE" })).totalMatches).toBe(1);
+      for (const query of ["missing", "what database", "staging 中文"]) {
+        expect((await retrieval.grep({ ...input, query })).totalMatches).toBe(0);
+      }
+      expect((await retrieval.grep({ ...input, mode: "regex", query: "database rollback" })).totalMatches).toBe(0);
+      const like = new RetrievalEngine(new ConversationStore(db, { fts5Available: false }),
+        new SummaryStore(db, { fts5Available: false }));
+      expect((await like.grep({ ...input, query: "database rollback" })).totalMatches).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
   itIfFts5("applies relevance ordering before limit for message search", async () => {
     const { db, conversationStore, summaryStore } = createStores();
     const retrieval = new RetrievalEngine(conversationStore, summaryStore);

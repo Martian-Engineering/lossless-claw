@@ -1,3 +1,5 @@
+import { buildAnyTermFts5Query } from "./store/fts5-sanitize.js";
+import { containsCjk } from "./store/full-text-fallback.js";
 import {
   closeSync,
   fstatSync,
@@ -105,6 +107,7 @@ export interface GrepInput {
 }
 
 export interface GrepResult {
+  broadened?: "any_term";
   messages: MessageSearchResult[];
   summaries: SummarySearchResult[];
   files: LargeFileSearchResult[];
@@ -382,27 +385,31 @@ export class RetrievalEngine {
       return { messages: [], summaries: [], files, totalMatches: files.length };
     }
 
-    const searchInput = { query, mode, conversationId, conversationIds, since, before, limit, sort };
-
-    const empty = { results: [], scanLimited: false };
-    const [messageOutcome, summaryOutcome] = await Promise.all([
-      scope === "summaries"
-        ? empty
-        : this.conversationStore.searchMessagesWithScanInfo(searchInput),
-      scope === "messages"
-        ? empty
-        : this.summaryStore.searchSummariesWithScanInfo(searchInput),
-    ]);
-    const messages: MessageSearchResult[] = messageOutcome.results;
-    const summaries: SummarySearchResult[] = summaryOutcome.results;
-
-    return {
-      messages,
-      summaries,
-      files: [],
-      totalMatches: messages.length + summaries.length,
-      scanLimited: messageOutcome.scanLimited || summaryOutcome.scanLimited,
+    const search = async (retry: boolean): Promise<GrepResult> => {
+      const searchInput = {
+        query, mode, conversationId, conversationIds, since, before, limit, sort,
+        ...(retry ? { queryForm: "any_term" as const, sort: "relevance" as const } : {}),
+      };
+      const empty = { results: [], scanLimited: false };
+      const [messages, summaries] = await Promise.all([
+        scope === "summaries" ? empty : this.conversationStore.searchMessagesWithScanInfo(searchInput),
+        scope === "messages" ? empty : this.summaryStore.searchSummariesWithScanInfo(searchInput),
+      ]);
+      return {
+        messages: messages.results,
+        summaries: summaries.results,
+        files: [],
+        totalMatches: messages.results.length + summaries.results.length,
+        scanLimited: messages.scanLimited || summaries.scanLimited,
+      };
     };
+    const strict = await search(false);
+    if (strict.totalMatches || strict.scanLimited || mode !== "full_text" ||
+        containsCjk(query) || !buildAnyTermFts5Query(query)) {
+      return strict;
+    }
+    const retry = await search(true);
+    return retry.totalMatches ? { ...retry, broadened: "any_term" } : strict;
   }
 
   // ── expand ───────────────────────────────────────────────────────────────

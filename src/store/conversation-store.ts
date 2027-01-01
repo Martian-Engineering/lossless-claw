@@ -6,7 +6,7 @@ import {
 } from "../db/context-ordinals.js";
 import { withDatabaseTransaction } from "../transaction-mutex.js";
 import { appendConversationScopeConstraint } from "./conversation-scope.js";
-import { sanitizeFts5Query } from "./fts5-sanitize.js";
+import { buildAnyTermFts5Query, sanitizeFts5Query } from "./fts5-sanitize.js";
 import { buildLikeSearchPlan, containsCjk, createFallbackSnippet } from "./full-text-fallback.js";
 import { buildMessageIdentityHash } from "./message-identity.js";
 import { parseUtcTimestamp, parseUtcTimestampOrNull } from "./parse-utc-timestamp.js";
@@ -214,6 +214,7 @@ export type ArchiveCause =
 export const DELIBERATE_ARCHIVE_CAUSES: ReadonlySet<ArchiveCause> = new Set(["manual-reset"]);
 
 export type MessageSearchInput = {
+  queryForm?: "all_terms" | "any_term";
   conversationId?: ConversationId;
   conversationIds?: ConversationId[];
   query: string;
@@ -1551,9 +1552,11 @@ export class ConversationStore {
         try {
           return { results: this.searchFullText(input, limit), scanLimited: false };
         } catch {
+          if (input.queryForm === "any_term") return { results: [], scanLimited: false };
           return this.searchLike(input, limit);
         }
       }
+      if (input.queryForm === "any_term") return { results: [], scanLimited: false };
       return this.searchLike(input, limit);
     }
     return this.searchRegex(input, limit);
@@ -1791,7 +1794,10 @@ export class ConversationStore {
    * 2. Load role, conversation and snippet for at most `limit` messages.
    */
   private searchFullText(input: MessageSearchInput, limit: number): MessageSearchResult[] {
-    const ftsQuery = sanitizeFts5Query(input.query);
+    const ftsQuery = input.queryForm === "any_term"
+      ? buildAnyTermFts5Query(input.query)
+      : sanitizeFts5Query(input.query);
+    if (!ftsQuery) return [];
     const where: string[] = [];
     const args: Array<string | number> = [ftsQuery];
     appendConversationScopeConstraint({

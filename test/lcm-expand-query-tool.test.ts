@@ -1633,6 +1633,7 @@ describe("createLcmExpandQueryTool", () => {
           createdAt: new Date("2026-01-01T00:01:00.000Z"),
         },
       ],
+      broadened: "any_term",
       totalMatches: 2,
     });
 
@@ -1682,6 +1683,7 @@ describe("createLcmExpandQueryTool", () => {
       prompt: "What regressed?",
     });
 
+    expect(result.details).toMatchObject({ broadened: "any_term" });
     expect(retrieval.grep).toHaveBeenCalledWith(
       expect.objectContaining({
         query: "deploy regression",
