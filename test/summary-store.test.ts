@@ -293,6 +293,74 @@ describe("SummaryStore shallow-tree helpers", () => {
     ]);
   });
 
+  it.each([
+    { label: "FTS5", fts5Available: true },
+    { label: "LIKE fallback", fts5Available: false },
+  ])(
+    "returns the covered time span on summary search hits ($label)",
+    async ({ fts5Available }) => {
+      const db = new DatabaseSync(":memory:");
+      db.exec("PRAGMA foreign_keys = ON");
+      const useFts = fts5Available && getLcmDbFeatures(db).fts5Available;
+      runLcmMigrations(db, { fts5Available: useFts });
+      const conversationStore = new ConversationStore(db, { fts5Available: useFts });
+      const summaryStore = new SummaryStore(db, { fts5Available: useFts });
+      const conversation = await conversationStore.createConversation({
+        sessionId: `summary-store-search-span-${String(useFts)}`,
+        title: "Summary search span",
+      });
+
+      const spanStart = new Date("2026-10-01T09:12:00.000Z");
+      const spanEnd = new Date("2026-10-03T18:40:00.000Z");
+      await summaryStore.insertSummary({
+        summaryId: "sum_span_known",
+        conversationId: conversation.conversationId,
+        kind: "leaf",
+        depth: 0,
+        content: "quokkaspan migration plan agreed 数据库迁移计划",
+        tokenCount: 5,
+        earliestAt: spanStart,
+        latestAt: spanEnd,
+      });
+      await summaryStore.insertSummary({
+        summaryId: "sum_span_unknown",
+        conversationId: conversation.conversationId,
+        kind: "condensed",
+        depth: 1,
+        content: "quokkaspan rollback notes 数据库迁移计划",
+        tokenCount: 4,
+      });
+
+      const searches = [
+        { mode: "full_text" as const, query: "quokkaspan" },
+        { mode: "regex" as const, query: "quokkaspan" },
+        // CJK goes through the trigram table (FTS5) or the CJK LIKE path.
+        { mode: "full_text" as const, query: "数据库迁移计划" },
+      ];
+      for (const { mode, query } of searches) {
+        const results = await summaryStore.searchSummaries({
+          conversationId: conversation.conversationId,
+          query,
+          mode,
+          limit: 10,
+        });
+        const byId = new Map(results.map((result) => [result.summaryId, result]));
+        const where = `${mode} ${query}`;
+
+        expect(byId.get("sum_span_known"), where).toMatchObject({
+          earliestAt: spanStart,
+          latestAt: spanEnd,
+          // The sort and filter time stays the latest covered time.
+          createdAt: spanEnd,
+        });
+        expect(byId.get("sum_span_unknown"), where).toMatchObject({
+          earliestAt: null,
+          latestAt: null,
+        });
+      }
+    },
+  );
+
   it("rejects large-file dedup reads outside the configured root", async () => {
     const { conversationStore, summaryStore } = createStores();
     const safeRoot = mkdtempSync(join(tmpdir(), "lcm-safe-root-"));

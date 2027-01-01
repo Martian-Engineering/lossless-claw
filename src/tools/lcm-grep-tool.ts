@@ -23,6 +23,40 @@ function formatDisplayTime(
   return formatTimestamp(date, timezone);
 }
 
+function toValidDate(value: Date | string | number | null | undefined): Date | null {
+  if (value == null) {
+    return null;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/**
+ * Render the time a summary hit refers to. A summary covers a span of source
+ * messages (earliestAt..latestAt), so show that span when it is known. When
+ * neither bound was recorded, the only time left is when the row was written,
+ * and the label says so.
+ */
+function formatSummaryHitTime(
+  hit: {
+    createdAt: Date;
+    earliestAt?: Date | string | null;
+    latestAt?: Date | string | null;
+  },
+  timezone: string,
+): string {
+  const earliest = toValidDate(hit.earliestAt);
+  const latest = toValidDate(hit.latestAt);
+  const start = earliest ?? latest;
+  const end = latest ?? earliest;
+  if (!start || !end) {
+    return `written ${formatDisplayTime(hit.createdAt, timezone)}`;
+  }
+  const startText = formatDisplayTime(start, timezone);
+  const endText = formatDisplayTime(end, timezone);
+  return startText === endText ? startText : `${startText} to ${endText}`;
+}
+
 const LcmGrepSchema = Type.Object({
   pattern: Type.String({
     description:
@@ -314,7 +348,7 @@ export function createLcmGrepTool(input: {
         lines.push("");
         for (const sum of result.summaries) {
           const snippet = truncateSnippet(sum.snippet);
-          const line = `- [conv=${sum.conversationId} ${sum.summaryId}] (${sum.kind}, ${formatDisplayTime(sum.createdAt, timezone)}): ${snippet}`;
+          const line = `- [conv=${sum.conversationId} ${sum.summaryId}] (${sum.kind}, ${formatSummaryHitTime(sum, timezone)}): ${snippet}`;
           if (currentChars + line.length > MAX_RESULT_CHARS) {
             lines.push("*(truncated — more results available)*");
             break;
@@ -377,6 +411,8 @@ export function createLcmGrepTool(input: {
             summaryId: sum.summaryId,
             kind: sum.kind,
             createdAt: sum.createdAt.toISOString(),
+            earliestAt: toValidDate(sum.earliestAt)?.toISOString() ?? null,
+            latestAt: toValidDate(sum.latestAt)?.toISOString() ?? null,
             snippet: truncateSnippet(sum.snippet),
           })),
           files: files.map((file) => ({

@@ -57,7 +57,7 @@ Searches run on a worker thread with a separate read-only SQLite connection, so 
 - `snippet` — Truncated content around the match
 - `conversationId` — Which conversation
 - `createdAt` — Timestamp
-- For summaries: `depth`, `kind`, `summaryId`
+- For summaries: `depth`, `kind`, `summaryId`, and `earliestAt` / `latestAt`, the span of source time the summary covers (`null` when it was not recorded). The text output shows that span, for example `(leaf, 2026-10-01 09:12 UTC to 2026-10-03 18:40 UTC)`; when no span was recorded it shows the time the summary was written, labeled `written`
 - For files: line number, byte offset, matched text, and a snippet from the first 512,000 bytes scanned per file
 
 **Examples:**
